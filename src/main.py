@@ -1,0 +1,507 @@
+"""WorkBuddy 自动签到 · 不忙脚本盒子入口。
+
+盒子启动脚本时，把参数 JSON 文件的路径作为命令行第一个参数传入。
+本文件解析 JSON 中的 environment / params，映射到 signin.py 的核心逻辑
+（原 CLI 的 action 即 params.mode），并把盒子参数转成对应的环境变量。
+
+多账号：账号由「添加账号」模式在浏览器登录后写入本地 auths 目录，运行时逐账号执行；
+没有本地账号时回退到桌面端单个登录态，保持老用法可用。
+
+作者：88lin
+仓库：https://github.com/88lin/workbuddy-auto-signin
+协议：MIT
+"""
+
+import json
+import os
+import sys
+import time
+import urllib.request
+import webbrowser
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import signin  # noqa: E402
+import wb_accounts  # noqa: E402
+import wb_local  # noqa: E402
+import wb_tencent  # noqa: E402
+
+APP_NAME = "WorkBuddy 自动签到"
+APP_VERSION = "1.5.1"
+APP_TAGLINE = "多账号签到 · 成长中心全自动 · 定时无忧"
+
+REFRESH_SKEW = 600
+ACCOUNT_INTERVAL = 1.5
+LOGIN_TIMEOUT = 900
+
+KNOWN_MODES = ("auto", "growth", "status", "doctor", "claim", "all", "login", "accounts")
+
+
+def _as_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _print_banner(stream=None):
+    """在终端打印脚本标头，让用户一眼看清正在运行什么。"""
+    stream = stream or sys.stdout
+    banner = (
+        "╔══════════════════════════════════════════╗\n"
+        "║  %s  v%s              ║\n"
+        "║  %s    ║\n"
+        "╚══════════════════════════════════════════╝\n"
+    ) % (APP_NAME, APP_VERSION, APP_TAGLINE)
+    print(banner, file=stream, flush=True)
+
+
+def _countdown(seconds=5):
+    """倒计时后自动退出，给用户留出阅读结果的时间。"""
+    for i in range(seconds, 0, -1):
+        print("\r%d 秒后自动关闭终端..." % i, end="", flush=True)
+        time.sleep(1)
+    print("\r终端即将关闭。                       ", flush=True)
+
+
+def _write_envelope(env, code, out_dict):
+    """无人值守时把结果写回 output_json（盒子信封契约：节点联动/定时任务记录结果）。"""
+    out_path = env.get("output_json")
+    if not out_path:
+        return
+    payload = out_dict if isinstance(out_dict, dict) else {}
+    envelope = {
+        "code": 0 if code == 0 else -1,
+        "msg": str(payload.get("msg") or payload.get("report") or ("ok" if code == 0 else "failed")),
+        "result": str(payload.get("result", "")),
+        "report": str(payload.get("report", "")),
+    }
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(envelope, f, ensure_ascii=False, indent=2)
+
+
+def _notify(env, notify_type, message):
+    """静默运行时通过盒子本地 API 发气泡通知；失败不影响脚本结果。"""
+    api_base = str((env or {}).get("api_base") or "").rstrip("/")
+    if not api_base:
+        return False
+    body = json.dumps({
+        "notify_type": notify_type,
+        "message": str(message or "")[:800],
+        "duration": 6000,
+    }, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        api_base + "/api/notify",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            resp.read()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _display_name(item):
+    nick = str(item.get("nickname") or "").strip()
+    if nick:
+        return nick
+    uid = str(item.get("uid") or "").strip()
+    if uid:
+        return uid[:8] + ("…" if len(uid) > 8 else "")
+    return os.path.basename(str(item.get("path") or item.get("file") or "本机账号"))
+
+
+def _out_text(out):
+    out = out if isinstance(out, dict) else {}
+    text = out.get("report") or out.get("growth")
+    if text:
+        return str(text)
+    if out.get("http") is not None:
+        return "HTTP %s" % out.get("http")
+    return str(out.get("result") or "完成")
+
+
+def _refresh_if_needed(item, session):
+    """账号 token 临近过期时自动续期并原子回写。返回 (ok, message)。"""
+    if item.get("external"):
+        return True, ""
+    auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
+    try:
+        expires_at = int(auth.get("expiresAt") or 0)
+    except (TypeError, ValueError):
+        expires_at = 0
+    if expires_at <= 0 or expires_at - time.time() > REFRESH_SKEW:
+        return True, ""
+    if not str(auth.get("refreshToken") or "").strip():
+        return True, ""
+
+    account = session.get("account") if isinstance(session.get("account"), dict) else {}
+    ok, message, fields = wb_tencent.refresh_token(
+        auth,
+        uid=str(account.get("uid") or ""),
+        enterprise_id=str(account.get("enterpriseId") or ""),
+        device_token=str(session.get("device_token") or ""),
+    )
+    if not ok:
+        return False, message
+
+    try:
+        auth_dir = os.path.dirname(os.path.abspath(item["path"]))
+        wb_accounts.update_tokens(item["file"], fields, auth_dir)
+    except Exception as e:  # noqa: BLE001
+        return False, "token 已刷新但回写失败（%s: %s）" % (type(e).__name__, e)
+
+    mapping = {
+        "access_token": "accessToken",
+        "refresh_token": "refreshToken",
+        "expires_at": "expiresAt",
+        "domain": "domain",
+    }
+    for key, value in fields.items():
+        if key in mapping:
+            auth[mapping[key]] = value
+    return True, message
+
+
+def _execute_account(mode, item):
+    """执行单个账号，返回 (退出码, 输出 dict)。"""
+    if item.get("error"):
+        return 1, {"result": "ERROR", "report": str(item["error"]), "needs_attention": True}
+    if wb_accounts.is_global_domain(item.get("domain")) or item.get("realm") == "global":
+        return 0, {"result": "SKIPPED", "report": "国际版无签到体系，已跳过"}
+
+    # 本机客户端会自己续期并轮换 refreshToken；执行前先取一次最新令牌，
+    # 避免签到脚本拿着被轮换掉的旧副本，续期时被判失效。
+    if item.get("uid") and not item.get("external"):
+        try:
+            wb_local.sync_account_from_local(
+                str(item["uid"]), os.path.dirname(os.path.abspath(item["path"])))
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        session = signin.load_session_retry(item["path"])
+    except Exception as e:  # noqa: BLE001
+        return 1, {"result": "ERROR",
+                   "report": "读取账号文件失败（%s: %s）" % (type(e).__name__, e),
+                   "needs_attention": True}
+
+    if mode != "doctor":
+        ok, message = _refresh_if_needed(item, session)
+        if not ok:
+            return 1, {"result": "AUTH_ERROR", "report": message, "needs_attention": True}
+
+    try:
+        signin._start_budget(mode)
+        return signin.run_account(mode, session)
+    except signin.AuthError as e:
+        return 1, e.output()
+    except Exception as e:  # noqa: BLE001
+        return 1, {"result": "ERROR",
+                   "report": "脚本运行异常（%s: %s）" % (type(e).__name__, e),
+                   "needs_attention": True}
+
+
+def _fallback_account():
+    """本地账号目录为空时，回退到桌面端单个登录态。"""
+    path, looked_in = signin.find_auth_file()
+    if not path or not os.path.exists(path):
+        return None, looked_in
+    return {
+        "file": path,
+        "path": path,
+        "uid": "",
+        "nickname": "本机桌面端",
+        "domain": "",
+        "skip_tasks": False,
+        "external": True,
+        "error": "",
+    }, looked_in
+
+
+def _result_icon(code, out):
+    result = str((out or {}).get("result") or "")
+    if result == "SKIPPED":
+        return "⏭️"
+    if code == 0:
+        return "✅"
+    return "❌"
+
+
+def _emit(on_event, event):
+    if not on_event:
+        return
+    try:
+        on_event(event)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _run_accounts(mode, accounts_dir, stream=None, on_event=None):
+    """逐账号执行，返回 (退出码, 汇总 dict)；on_event 用于窗口实时进度。"""
+    listed = wb_accounts.list_accounts(accounts_dir)
+    results = []
+
+    if listed:
+        entries = listed
+    else:
+        fallback, looked_in = _fallback_account()
+        if fallback is None:
+            out = {
+                "result": "NO_AUTH",
+                "msg": "未找到可用账号",
+                "report": ("未找到 WorkBuddy 登录凭据。请先用「添加账号」登录；"
+                           "或在本机登录 WorkBuddy 桌面端。已检查：%s")
+                          % "；".join(looked_in or []),
+            }
+            if stream:
+                print("❌ %s" % out["report"], file=stream, flush=True)
+            _emit(on_event, {
+                "type": "done", "code": 2, "result": "NO_AUTH",
+                "msg": out["msg"], "report": out["report"], "summary": "",
+                "total": 0, "succeeded": 0, "skipped": 0, "failed": 0,
+            })
+            return 2, out
+        entries = [fallback]
+
+    total = len(entries)
+    _emit(on_event, {
+        "type": "plan",
+        "mode": mode,
+        "entries": [{
+            "index": index,
+            "name": _display_name(item),
+            "uid": str(item.get("uid") or ""),
+            "skip": bool(item.get("skip_tasks")),
+        } for index, item in enumerate(entries, 1)],
+    })
+
+    for index, item in enumerate(entries, 1):
+        name = _display_name(item)
+        _emit(on_event, {"type": "account_start", "index": index,
+                         "total": total, "name": name})
+        if item.get("skip_tasks"):
+            code, out = 0, {"result": "SKIPPED",
+                            "report": "已按账号设置跳过定时任务"}
+        else:
+            if stream:
+                print("[%d/%d] %s：开始执行..." % (index, total, name),
+                      file=stream, flush=True)
+            code, out = _execute_account(mode, item)
+        results.append({"item": item, "code": code, "out": out})
+        if stream:
+            print("[%d/%d] %s %s：%s" % (
+                index, total, _result_icon(code, out), name, _out_text(out)),
+                file=stream, flush=True)
+        _emit(on_event, {
+            "type": "account_done", "index": index, "total": total,
+            "name": name, "code": code,
+            "result": str((out or {}).get("result") or ""),
+            "text": _out_text(out),
+        })
+        if index < total and not item.get("skip_tasks"):
+            time.sleep(ACCOUNT_INTERVAL)
+
+    lines = []
+    for i, entry in enumerate(results, 1):
+        item = entry["item"]
+        lines.append("[%d/%d] %s %s：%s" % (
+            i, len(results), _result_icon(entry["code"], entry["out"]),
+            _display_name(item), _out_text(entry["out"])))
+
+    failed = [entry for entry in results if entry["code"] != 0]
+    skipped = [entry for entry in results
+               if entry["code"] == 0
+               and str(entry["out"].get("result") or "") == "SKIPPED"]
+    succeeded = len(results) - len(failed) - len(skipped)
+    if not results:
+        result = "FAILED"
+    elif not failed:
+        result = "OK"
+    elif len(failed) == len(results):
+        result = "FAILED"
+    else:
+        result = "PARTIAL"
+
+    summary = "共 %d 个账号：成功 %d / 跳过 %d / 失败 %d" % (
+        len(results), succeeded, len(skipped), len(failed))
+    msg = "多账号运行完成：成功 %d / 跳过 %d / 失败 %d" % (
+        succeeded, len(skipped), len(failed))
+    report = "\n".join(lines + ([summary] if lines else []))
+    if stream:
+        print("", file=stream, flush=True)
+        print(summary, file=stream, flush=True)
+    code = 0 if not failed else 1
+    _emit(on_event, {
+        "type": "done", "code": code, "result": result,
+        "msg": msg, "report": report, "summary": summary,
+        "total": len(results), "succeeded": succeeded,
+        "skipped": len(skipped), "failed": len(failed),
+    })
+    return code, {"result": result, "msg": msg, "report": report}
+
+
+def _list_accounts(accounts_dir, stream):
+    listed = wb_accounts.list_accounts(accounts_dir)
+    if not listed:
+        print("本地还没有账号。请把运行模式改为「添加账号」登录。", file=stream, flush=True)
+        return 0, {"result": "OK", "msg": "本地还没有账号", "report": "本地还没有账号"}
+    lines = []
+    for i, item in enumerate(listed, 1):
+        exp = item.get("expires_at") or 0
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(exp)) if exp else "未知"
+        extra = "｜%s" % item["error"] if item.get("error") else ""
+        line = "[%d] %s  uid=%s  到期=%s%s" % (
+            i, _display_name(item), item.get("uid") or "-", when, extra)
+        lines.append(line)
+        print(line, file=stream, flush=True)
+    return 0, {"result": "OK", "msg": "共 %d 个账号" % len(listed),
+               "report": "\n".join(lines)}
+
+
+def _run_login(accounts_dir, stream):
+    try:
+        info = wb_tencent.start_login()
+    except wb_tencent.TencentError as e:
+        print("❌ %s" % e, file=stream, flush=True)
+        return 2, {"result": "ERROR", "report": str(e), "needs_attention": True}
+
+    url = info.get("authUrl") or ""
+    print("请打开下面的链接完成登录（支持扫码或手机号）：", file=stream, flush=True)
+    print(url, file=stream, flush=True)
+    try:
+        webbrowser.open(url)
+    except Exception:  # noqa: BLE001
+        pass
+    print("登录完成后会自动保存账号，请勿关闭本窗口。", file=stream, flush=True)
+
+    state = info["state"]
+    deadline = time.time() + LOGIN_TIMEOUT
+    last_status = ""
+    while time.time() < deadline:
+        time.sleep(2)
+        try:
+            result = wb_tencent.poll_login(state)
+        except wb_tencent.TencentError as e:
+            if last_status != "network":
+                print("⚠️ 轮询失败，继续重试：%s" % e, file=stream, flush=True)
+                last_status = "network"
+            continue
+        status = result.get("status")
+        if status == "ready":
+            try:
+                filename, existed = wb_accounts.save_account(result, accounts_dir)
+            except Exception as e:  # noqa: BLE001
+                message = "账号已授权，但写入账号文件失败（%s: %s）" % (
+                    type(e).__name__, e)
+                print("❌ %s" % message, file=stream, flush=True)
+                return 2, {"result": "ERROR", "report": message, "needs_attention": True}
+            wb_tencent.drop_state(state)
+            action = "更新" if existed else "添加"
+            name = result.get("nickname") or str(result.get("uid"))[:8]
+            message = "%s账号成功：%s（%s）" % (action, name, filename)
+            print("✅ %s" % message, file=stream, flush=True)
+            return 0, {"result": "OK", "msg": message, "report": message}
+        if status == "expired":
+            message = "授权链接已过期，请重新选择「添加账号」"
+            print("❌ %s" % message, file=stream, flush=True)
+            return 2, {"result": "ERROR", "report": message, "needs_attention": True}
+        if status == "invalid":
+            message = "登录状态已失效，请重新选择「添加账号」"
+            print("❌ %s" % message, file=stream, flush=True)
+            return 2, {"result": "ERROR", "report": message, "needs_attention": True}
+        if last_status != "waiting":
+            print("等待授权中...", file=stream, flush=True)
+            last_status = "waiting"
+
+    message = "登录超时（%d 秒），请重新选择「添加账号」" % LOGIN_TIMEOUT
+    print("❌ %s" % message, file=stream, flush=True)
+    return 2, {"result": "ERROR", "report": message, "needs_attention": True}
+
+
+def main():
+    with open(sys.argv[1], encoding="utf-8") as f:
+        payload = json.load(f)
+    env = payload.get("environment") or {}
+    params = payload.get("params") or {}
+
+    mode = str(params.get("mode", "auto"))
+    budget = _as_int(params.get("budget_seconds", 0))
+    accounts_dir = str(params.get("accounts_dir", "")).strip()
+    if not accounts_dir:
+        accounts_dir = wb_accounts.default_auth_dir()
+    auth_file = str(params.get("auth_file", "")).strip()
+
+    if budget > 0:
+        os.environ["WORKBUDDY_BUDGET_SECONDS"] = str(budget)
+    if auth_file:
+        os.environ["WORKBUDDY_AUTH_FILE"] = auth_file
+
+    invoke_mode = env.get("invoke_mode")
+    manual = invoke_mode == "manual"
+    if invoke_mode == "scheduled":
+        os.environ["WORKBUDDY_PROGRESS"] = "1"
+        _print_banner(sys.stderr)
+
+    if manual:
+        import webui
+        code, message = webui.open_window(env, accounts_dir, _run_accounts)
+        if message:
+            print("❌ %s" % message, file=sys.stderr, flush=True)
+            _notify(env, "error", "WorkBuddy 窗口启动失败：%s" % message)
+        return code
+
+    if mode not in KNOWN_MODES:
+        code = 2
+        out = {"result": "ERROR",
+               "report": "未知运行模式：%s（可用：%s）" % (mode, " / ".join(KNOWN_MODES)),
+               "needs_attention": True}
+        if invoke_mode == "node" or (invoke_mode == "scheduled" and env.get("output_json")):
+            _write_envelope(env, code, out)
+        else:
+            print(out["report"], file=sys.stderr, flush=True)
+        if invoke_mode == "scheduled":
+            _notify(env, "error", out["report"])
+        return code
+
+    if mode in ("login", "accounts") and invoke_mode in ("node", "scheduled"):
+        code = 2
+        out = {"result": "ERROR",
+               "report": "「%s」只能在手动运行时使用" % (
+                   "添加账号" if mode == "login" else "查看账号"),
+               "needs_attention": True}
+        _write_envelope(env, code, out)
+        if invoke_mode == "scheduled":
+            _notify(env, "error", out["report"])
+        return code
+
+    if mode == "login":
+        code, out = _run_login(accounts_dir, sys.stdout)
+    elif mode == "accounts":
+        code, out = _list_accounts(accounts_dir, sys.stdout)
+    else:
+        stream = sys.stderr if invoke_mode == "scheduled" else None
+        if stream:
+            print("账号目录：%s" % accounts_dir, file=stream, flush=True)
+        code, out = _run_accounts(mode, accounts_dir, stream)
+
+    if invoke_mode == "node":
+        _write_envelope(env, code, out)
+        return code
+    if invoke_mode == "scheduled":
+        if env.get("output_json"):
+            _write_envelope(env, code, out)
+        _notify(env, "success" if code == 0 else "error",
+                out.get("msg") or out.get("report") or "WorkBuddy 签到完成")
+        return code
+
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WorkBuddy多账号签到</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div class="panel">
+    <header class="header">
+      <h1>WorkBuddy多账号签到</h1>
+      <p class="subtitle">添加账号 · 一键签到 · 自动续期 · 本地切换</p>
+    </header>
+
+    <main class="stage">
+      <section class="card accounts-card">
+        <div class="card-head">
+          <span class="label">已保存账号</span>
+          <span class="card-head-meta">
+            <span id="account-count" class="hint">正在读取</span>
+            <button id="btn-local" class="ghost tiny" type="button">本机账号</button>
+            <button id="btn-credits" class="ghost tiny" type="button">刷新积分</button>
+          </span>
+        </div>
+        <div id="account-list" class="account-list"></div>
+        <div id="empty-state" class="empty" hidden>
+          <p id="empty-text">还没有保存账号，点击下方「添加账号」登录。</p>
+          <p id="fallback-hint" class="hint" hidden>未添加账号时，将使用本机 WorkBuddy 桌面端登录态。</p>
+        </div>
+      </section>
+
+      <section class="card run-card">
+        <div class="field">
+          <label for="mode" class="label">执行内容</label>
+          <select id="mode" class="select">
+            <option value="auto">签到 + 成长中心</option>
+            <option value="growth">仅成长中心</option>
+            <option value="claim">仅领取签到</option>
+            <option value="all">状态 + 领取</option>
+            <option value="status">仅查签到状态</option>
+            <option value="doctor">离线检查凭据</option>
+          </select>
+        </div>
+
+        <div id="run-status" class="run-status" hidden>
+          <div class="run-head">
+            <span id="run-title">正在执行</span>
+            <span id="run-progress" class="hint"></span>
+          </div>
+          <div id="run-list" class="run-list"></div>
+          <div id="run-summary" class="summary" hidden></div>
+        </div>
+
+        <div id="error" class="error" role="alert" hidden></div>
+
+        <div class="button-row">
+          <button id="btn-add" class="ghost" type="button">添加账号</button>
+          <button id="btn-run" class="primary" type="button">开始签到</button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span class="hint footer-hint">在「不忙盒子」里设置定时运行，之后每天自动签到、领取成长奖励，无需手动打开。</span>
+    </footer>
+  </div>
+
+  <div id="login-overlay" class="overlay" hidden>
+    <div class="card modal login-modal" role="dialog" aria-modal="true" aria-labelledby="login-title">
+      <h2 id="login-title" class="modal-title">添加账号</h2>
+      <p class="subtitle modal-subtitle">浏览器会自动打开 WorkBuddy 登录页，用微信 / QQ 扫码或手机号登录</p>
+
+      <ol class="login-steps">
+        <li>在浏览器中完成登录</li>
+        <li>授权成功后，窗口会自动保存账号</li>
+      </ol>
+
+      <div id="login-link-row" class="link-row" hidden>
+        <span id="login-link" class="link-text"></span>
+        <button id="btn-copy" class="ghost tiny" type="button">复制链接</button>
+        <button id="btn-open" class="ghost tiny" type="button">在浏览器打开</button>
+      </div>
+
+      <div id="login-status" class="login-status">正在打开浏览器…</div>
+      <div id="login-error-box" class="error" role="alert" hidden></div>
+
+      <div class="button-row modal-actions">
+        <button id="btn-login-cancel" class="ghost" type="button">取消</button>
+        <button id="btn-login-retry" class="primary" type="button" hidden>重新打开登录页</button>
+      </div>
+
+      <p class="hint center">登录链接约 15 分钟有效，过期请重新打开</p>
+    </div>
+  </div>
+
+  <div id="local-overlay" class="overlay" hidden>
+    <div class="card modal local-modal" role="dialog" aria-modal="true" aria-labelledby="local-title">
+      <h2 id="local-title" class="modal-title">本机客户端</h2>
+      <p class="subtitle modal-subtitle">把本机的 WorkBuddy / CodeBuddy 切换到已保存账号</p>
+
+      <div id="local-list" class="local-list"></div>
+
+      <div id="local-confirm" class="local-confirm" hidden>
+        <p id="local-confirm-text" class="hint"></p>
+        <div class="button-row local-confirm-actions">
+          <button id="btn-confirm-cancel" class="ghost small" type="button">取消</button>
+          <button id="btn-confirm-ok" class="primary small" type="button">确认</button>
+        </div>
+      </div>
+
+      <div id="local-status" class="local-status" hidden></div>
+      <div id="local-error" class="error" role="alert" hidden></div>
+
+      <div class="button-row modal-actions">
+        <button id="btn-local-close" class="ghost" type="button">关闭</button>
+      </div>
+      <p class="hint center">切换前会自动备份当前登录，可随时回滚；客户端运行中会自动重启生效。</p>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

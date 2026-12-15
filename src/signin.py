@@ -357,6 +357,8 @@ def _registry_workbuddy_exe():
                             display = winreg.QueryValueEx(sub, "DisplayName")[0]
                             if not isinstance(display, str) or "WorkBuddy" not in display:
                                 continue
+                            if "manager" in display.lower():
+                                continue
                             for field in ("DisplayIcon", "InstallLocation"):
                                 try:
                                     candidate = _clean_registry_path(
@@ -372,7 +374,33 @@ def _registry_workbuddy_exe():
     return None
 
 
+def _versioned_app_exe(launcher):
+    """在版本目录里找能跑 ELECTRON_RUN_AS_NODE 的 WorkBuddy-app.exe。
+
+    启动器 WorkBuddy.exe 在客户端已运行时会把参数转交给单实例，
+    凭据助手因此拿不到 stdin；真正能作为 Node 运行的是版本目录里的 app 二进制。
+    """
+    directory = os.path.dirname(launcher)
+    candidates = [os.path.join(directory, "WorkBuddy-app.exe")]
+    versions = os.path.join(directory, "versions")
+    if os.path.isdir(versions):
+        def key(name):
+            return tuple(int(x) for x in re.findall(r"\d+", name)[:4])
+        for name in sorted(os.listdir(versions), key=key, reverse=True):
+            candidates.append(os.path.join(versions, name, "WorkBuddy-app.exe"))
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 def find_workbuddy_runtime():
+    launcher = find_workbuddy_launcher()
+    app_exe = _versioned_app_exe(launcher)
+    return app_exe or launcher
+
+
+def find_workbuddy_launcher():
     override = os.environ.get("WORKBUDDY_EXE")
     if override:
         path = os.path.abspath(os.path.expanduser(override))
@@ -394,9 +422,14 @@ def find_workbuddy_runtime():
     elif sys.platform == "darwin":
         candidates = [_mac_runtime(os.path.join(root, "WorkBuddy.app"))
                       for root in ("/Applications", os.path.join(home, "Applications"))]
-    for path in candidates:
-        if path and os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK)):
-            return os.path.abspath(path)
+    valid = [os.path.abspath(path) for path in candidates
+             if path and os.path.isfile(path)
+             and (os.name == "nt" or os.access(path, os.X_OK))]
+    for path in valid:
+        if _versioned_app_exe(path):
+            return path
+    if valid:
+        return valid[0]
     raise AuthError("RUNTIME_NOT_FOUND")
 
 
@@ -494,6 +527,18 @@ def resolve_session(session):
         token = _run_auth_helper(find_workbuddy_runtime(), {"operation": "decrypt", "value": token})["accessToken"]
     _sensitive_values.add(token)
     return dict(session, auth=dict(session["auth"], accessToken=token))
+
+
+def decrypt_field(value):
+    """解密客户端加密的单个凭据字段（本机账号导入 / 令牌同步使用）。
+
+    只接受 sym-v1 字段封装；明文返回值原样透传。
+    """
+    if isinstance(value, str):
+        return value
+    _start_budget("doctor")
+    return _run_auth_helper(
+        find_workbuddy_runtime(), {"operation": "decrypt", "value": value})["accessToken"]
 
 
 def run_doctor(session):
@@ -969,8 +1014,9 @@ def emit(out, action):
             pass  # stdout 不可用（编码/管道问题）时退到日志，至少不把结果丢掉
 
     line = "[%s] %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), payload)
-    default_log = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signin.log")
-    # 自定义路径不可写时回退到脚本同目录，避免无窗口运行下结果彻底丢失
+    default_log = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "signin.log")
+    # 自定义路径不可写时回退到项目根目录，避免无窗口运行下结果彻底丢失
     for path in (os.environ.get("WORKBUDDY_SIGNIN_LOG") or default_log, default_log):
         try:
             with open(path, "a", encoding="utf-8") as lf:
@@ -1620,6 +1666,62 @@ def main():
         emit({"result": "ERROR", "report": "脚本运行异常（%s）" % type(e).__name__,
               "needs_attention": True}, action)
         return 2
+
+
+def run_account(action, session):
+    """执行一个已加载的会话，返回 (退出码, 输出)，不打印、不写日志。
+
+    供多账号编排复用；调用方需先调用 _start_budget(action) 启动该账号的
+    时间预算。单账号 CLI 仍走 _run，输出行为保持不变。
+    """
+    if action == "doctor":
+        return 0, run_doctor(session)
+
+    session = resolve_session(session)
+    headers = build_headers(session)
+    endpoint = ((session.get("auth") or {}).get("endpoint") or DEFAULT_ENDPOINT).rstrip("/")
+
+    if action in ("auto", "silent"):
+        code, out, _ = run_daily(headers, endpoint)
+        return code, out
+
+    if action in POLL_ACTIONS:
+        code, out, quiet = run_daily(headers, endpoint)
+        out["trigger"] = "poll"
+        out["quiet"] = quiet
+        return code, out
+
+    if action == "growth":
+        code, out = run_growth(headers, endpoint)
+        out["needs_attention"] = code != 0
+        return code, out
+
+    status_info = None
+    if action in ("status", "all"):
+        scode, sbody = post(endpoint + "/v2/billing/meter/checkin-activity-status",
+                            headers, retry=True)
+        if scode in (401, 403):
+            return 1, dict(_auth_failure(scode), step="status")
+        status_ok = 200 <= scode < 300
+        status_info = {"step": "status", "http": scode, "body": sbody,
+                       "needs_attention": not status_ok}
+        if action == "status" or not status_ok:
+            return (0 if status_ok else 1), status_info
+
+    if action in ("claim", "all"):
+        ccode, cbody = post(endpoint + "/v2/billing/meter/daily-checkin",
+                            headers, retry=True)
+        if ccode in (401, 403):
+            return 1, dict(_auth_failure(ccode), step="claim")
+        success = 200 <= ccode < 300 or (ccode == 400 and _is_already_checked_in(cbody))
+        out = {"step": "claim", "http": ccode, "body": cbody,
+               "needs_attention": not success}
+        if status_info is not None:
+            out["status"] = status_info
+        return (0 if success else 1), out
+
+    return 2, {"result": "ERROR",
+               "report": "未知命令：%s" % action, "needs_attention": True}
 
 
 def _run(action):
