@@ -97,8 +97,8 @@ h1 {
 }
 
 .accounts-card {
-  flex: 1;
-  min-height: 112px;
+  flex: 1 1 0;
+  min-height: 260px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -191,6 +191,30 @@ h1 {
   font-size: 12px;
   line-height: 17px;
   color: #b42318;
+}
+
+.account-expiry {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-expiry.muted {
+  color: #8a8f98;
+}
+
+.account-expiry.soon {
+  color: #b45309;
+  font-weight: 600;
+}
+
+.account-expiry.urgent {
+  color: #b42318;
+  font-weight: 600;
 }
 
 .account-credit {
@@ -299,7 +323,21 @@ h1 {
 }
 
 .run-card {
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.run-card > * {
   flex-shrink: 0;
+}
+
+.run-card > .run-status {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .field {
@@ -447,6 +485,10 @@ button:disabled:hover {
   gap: 8px;
 }
 
+.run-status > * {
+  flex-shrink: 0;
+}
+
 .run-head {
   display: flex;
   align-items: baseline;
@@ -460,8 +502,6 @@ button:disabled:hover {
 }
 
 .run-list {
-  max-height: 120px;
-  overflow: auto;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -635,20 +675,56 @@ button:disabled:hover {
   margin-top: 12px;
 }
 .local-modal {
-  max-width: 480px;
+  max-width: 440px;
+  padding: 20px 20px 18px;
+}
+
+.local-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.local-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #f4f5f7;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.local-chip.warn {
+  background: #fff7ed;
+  color: #b45309;
+}
+
+.local-note {
+  margin: 10px 0 0;
+  text-align: center;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-3);
 }
 
 .local-list {
-  margin-top: 14px;
+  margin-top: 10px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   overflow: auto;
 }
 
 .local-item {
   flex-shrink: 0;
-  padding: 12px;
+  padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius-item);
   background: var(--surface);
@@ -662,36 +738,83 @@ button:disabled:hover {
   gap: 8px;
 }
 
+.local-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
 .local-name {
+  flex-shrink: 0;
   font-size: 14px;
   font-weight: 600;
   line-height: 20px;
+  white-space: nowrap;
 }
 
-.local-run {
-  flex-shrink: 0;
+.local-current {
+  min-width: 0;
   font-size: 12px;
   line-height: 18px;
-  color: var(--text-3);
-}
-
-.local-run.on {
-  color: #0f766e;
-  font-weight: 600;
-}
-
-.local-sub {
-  margin-top: 3px;
-  font-size: 12px;
-  line-height: 17px;
   color: var(--text-3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.local-current.missing {
+  color: #b45309;
+}
+
+.local-run {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #ecfdf5;
+  color: #0f766e;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.local-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.local-tool {
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.local-tool:hover {
+  background: #f4f5f7;
+  color: var(--text);
+}
+
+.local-tool:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.local-tool:disabled:hover {
+  background: transparent;
+  color: var(--text-3);
+}
+
 .local-err {
-  margin-top: 4px;
+  margin-top: 6px;
   font-size: 12px;
   line-height: 17px;
   color: #b42318;
@@ -707,14 +830,16 @@ button:disabled:hover {
 .local-select {
   flex: 1;
   min-width: 0;
-  padding: 8px 30px 8px 10px;
+  padding: 7px 28px 7px 10px;
   font-size: 13px;
   line-height: 17px;
 }
 
-.local-backup {
-  margin-left: auto;
-  font-size: 12px;
+.local-switch {
+  flex-shrink: 0;
+  padding: 7px 14px;
+  font-size: 13px;
+  line-height: 17px;
 }
 
 .local-status {
@@ -727,6 +852,7 @@ button:disabled:hover {
   font-size: 13px;
   line-height: 20px;
 }
+
 .local-confirm {
   margin-top: 10px;
   padding: 10px 12px;
@@ -736,15 +862,12 @@ button:disabled:hover {
 }
 
 .local-confirm .hint {
+  margin: 0;
   color: #8a3b33;
 }
 
 .local-confirm-actions {
   margin-top: 8px;
-}
-.local-missing {
-  margin-top: 6px;
-  color: #8a6d3b;
 }
 .account-list::-webkit-scrollbar,
 .run-list::-webkit-scrollbar,

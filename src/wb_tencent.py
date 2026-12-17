@@ -340,16 +340,91 @@ def _credit_fail(message, expired=False):
         "unlimited": False,
         "expired": bool(expired),
         "message": str(message),
+        "expiring_at": 0,
+        "expiring_credits": 0,
+        "expiry_known": False,
     }
 
 
-def _credit_success(credits, message="查询成功"):
-    return {
+def _credit_success(credits, message="查询成功", **extra):
+    result = {
         "ok": True,
         "credits": credits,
         "unlimited": False,
         "expired": False,
         "message": str(message),
+        "expiring_at": 0,
+        "expiring_credits": 0,
+        "expiry_known": False,
+    }
+    result.update(extra)
+    return result
+
+
+def _parse_local_time(value):
+    if not isinstance(value, str) or not value.strip():
+        return 0
+    text = value.strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return int(time.mktime(time.strptime(text, fmt)))
+        except (ValueError, OverflowError):
+            continue
+    return 0
+
+
+def _package_expiry_ts(item):
+    """积分包到期时间：优先 DeductionEndTime（毫秒时间戳），再退回字符串时间。"""
+    raw = item.get("DeductionEndTime")
+    ts = 0
+    if raw not in (None, "", 0, "0"):
+        try:
+            ts = int(float(raw))
+        except (TypeError, ValueError):
+            ts = 0
+        if ts > 10 ** 12:
+            ts //= 1000
+    if ts > 0:
+        return ts
+    for key in ("ExpiredTime", "CycleEndTime"):
+        ts = _parse_local_time(item.get(key))
+        if ts > 0:
+            return ts
+    return 0
+
+
+def _expiry_from_accounts(accounts, now=None):
+    """从积分包明细里找剩余积分中最早到期的一笔（同一时间到期的合并计数）。"""
+    now = time.time() if now is None else now
+    nearest = 0
+    nearest_credits = 0.0
+    for item in accounts or []:
+        if not isinstance(item, dict) or not _is_credit_unit(item):
+            continue
+        status = item.get("Status")
+        try:
+            status_code = int(status) if status is not None else 0
+        except (TypeError, ValueError):
+            status_code = 0
+        if status_code != 0:
+            continue
+        remain = _package_remain(item)
+        if remain <= 0:
+            continue
+        ts = _package_expiry_ts(item)
+        if ts <= 0 or ts <= now:
+            continue
+        if nearest and ts > nearest:
+            continue
+        if ts == nearest:
+            nearest_credits += remain
+        else:
+            nearest = ts
+            nearest_credits = remain
+    return {
+        "expiring_at": int(nearest) if nearest else 0,
+        "expiring_credits": _round_credits(nearest_credits) if nearest else 0,
+        "expiry_known": True,
     }
 
 
@@ -418,8 +493,9 @@ def _fetch_credit_summary(base, headers, timeout):
 
 
 def _fetch_personal_credits(base, paths, headers, timeout):
+    """总积分取汇总接口，最近到期时间取积分包明细接口；明细失败不影响余额显示。"""
     summary = _fetch_credit_summary(base, headers, timeout)
-    if summary is not None:
+    if summary is not None and summary.get("expired"):
         return summary
 
     status = 0
@@ -433,18 +509,28 @@ def _fetch_personal_credits(base, paths, headers, timeout):
 
     code, data = _envelope(status, body)
     if status in (401, 403) or code in (401, 403):
+        if summary is not None:
+            return summary
         return _credit_fail("登录状态已失效，请重新登录", expired=True)
-    if not (200 <= status < 300) or code != 0:
-        return _credit_error(status, code, body)
+    detail_ok = (200 <= status < 300) and code == 0
+    accounts = _extract_accounts(data) if detail_ok else None
+    expiry = {"expiring_at": 0, "expiring_credits": 0, "expiry_known": False}
+    if accounts is not None:
+        expiry = _expiry_from_accounts(accounts)
 
-    accounts = _extract_accounts(data)
+    if summary is not None:
+        result = dict(summary)
+        result.update(expiry)
+        return result
+    if not detail_ok:
+        return _credit_error(status, code, body)
     if accounts is None:
         return _credit_fail("查询失败：响应结构无法识别")
     total = 0.0
     for item in accounts:
         if isinstance(item, dict) and _is_credit_unit(item):
             total += max(0.0, _package_remain(item))
-    return _credit_success(_round_credits(total))
+    return _credit_success(_round_credits(total), **expiry)
 
 
 def _fetch_enterprise_credits(base, headers, timeout):
@@ -473,6 +559,9 @@ def _fetch_enterprise_credits(base, headers, timeout):
             "unlimited": True,
             "expired": False,
             "message": "企业额度不限量",
+            "expiring_at": 0,
+            "expiring_credits": 0,
+            "expiry_known": False,
         }
     raw_used = data.get("credit")
     if raw_used is None:

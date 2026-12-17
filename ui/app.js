@@ -26,6 +26,7 @@
     },
     local: {
       targets: [],
+      shared: null,
       loading: false,
       busy: false,
       pending: null
@@ -114,6 +115,17 @@
       pad(date.getMinutes());
   }
 
+  function formatShortTime(seconds) {
+    var date = new Date(seconds * 1000);
+    if (isNaN(date.getTime())) {
+      return '未知';
+    }
+    var prefix = date.getFullYear() === new Date().getFullYear() ? '' :
+      date.getFullYear() + '-';
+    return prefix + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) +
+      ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
+  }
+
   function maskUid(uid) {
     if (!uid) {
       return '';
@@ -198,6 +210,135 @@
     return {value: '—', cls: 'muted', title: '尚未查询'};
   }
 
+  function expiryState(account) {
+    var result = state.credits[account.file];
+    if (!result || !result.ok || result.unlimited) {
+      return null;
+    }
+    if (typeof result.credits === 'number' && result.credits <= 0) {
+      return null;
+    }
+    if (!result.expiry_known) {
+      return {
+        level: 'muted',
+        text: '积分到期时间暂无法获取',
+        compact: '',
+        title: '暂时无法获取积分到期时间'
+      };
+    }
+    var at = Number(result.expiring_at || 0);
+    if (!at) {
+      return {
+        level: 'muted',
+        text: '无到期积分',
+        compact: '',
+        title: '当前没有将要到期的积分'
+      };
+    }
+    var now = Date.now() / 1000;
+    var left = at - now;
+    var creditsText = formatCredits(Number(result.expiring_credits || 0));
+    var shortTime = formatShortTime(at);
+    var fullTime = formatTime(at);
+    if (left <= 0) {
+      return {
+        level: 'urgent',
+        text: '积分已到期：' + shortTime + '（' + creditsText + ' 积分）',
+        compact: '已到期 ' + shortTime,
+        title: '积分到期时间：' + fullTime
+      };
+    }
+    if (left > 365 * 86400) {
+      return {
+        level: 'muted',
+        text: '积分长期有效',
+        compact: '',
+        title: '最近到期时间：' + fullTime + '（' + creditsText + ' 积分）'
+      };
+    }
+    var days = Math.max(1, Math.ceil(left / 86400));
+    if (left <= 3 * 86400) {
+      return {
+        level: 'urgent',
+        text: '积分即将到期：' + shortTime + '（' + creditsText + ' 积分，剩 ' + days + ' 天）',
+        compact: '即将到期 ' + shortTime + '（' + creditsText + ' 积分，剩 ' + days + ' 天）',
+        title: '积分到期时间：' + fullTime
+      };
+    }
+    if (left <= 7 * 86400) {
+      return {
+        level: 'soon',
+        text: '积分即将到期：' + shortTime + '（' + creditsText + ' 积分，剩 ' + days + ' 天）',
+        compact: '即将到期 ' + shortTime + '（' + creditsText + ' 积分，剩 ' + days + ' 天）',
+        title: '积分到期时间：' + fullTime
+      };
+    }
+    return {
+      level: 'normal',
+      text: '积分最近到期：' + shortTime + '（' + creditsText + ' 积分）',
+      compact: '最近到期 ' + shortTime + '（' + creditsText + ' 积分）',
+      title: '积分到期时间：' + fullTime
+    };
+  }
+
+  function expiryOptionLabel(account) {
+    var result = state.credits[account.file];
+    if (!result || !result.ok || result.unlimited || !result.expiry_known) {
+      return '';
+    }
+    var at = Number(result.expiring_at || 0);
+    if (!at) {
+      return '';
+    }
+    var now = Date.now() / 1000;
+    if (at <= now || at - now > 365 * 86400) {
+      return '';
+    }
+    var label = formatShortTime(at) + ' 积分到期';
+    return at - now <= 7 * 86400 ? '⚠ ' + label : label;
+  }
+
+  function renderLocalNearestExpiry() {
+    var box = el('local-expiry');
+    if (!box) {
+      return;
+    }
+    var now = Date.now() / 1000;
+    var best = null;
+    state.accounts.forEach(function (account) {
+      var result = state.credits[account.file];
+      if (!result || !result.ok || result.unlimited || !result.expiry_known) {
+        return;
+      }
+      if (typeof result.credits === 'number' && result.credits <= 0) {
+        return;
+      }
+      var at = Number(result.expiring_at || 0);
+      if (!at || at <= now) {
+        return;
+      }
+      if (!best || at < best.at) {
+        best = {account: account, result: result, at: at};
+      }
+    });
+    if (!best || best.at - now > 365 * 86400) {
+      box.hidden = true;
+      box.textContent = '';
+      syncLocalMeta();
+      return;
+    }
+    var creditsText = formatCredits(Number(best.result.expiring_credits || 0));
+    var urgent = best.at - now <= 7 * 86400;
+    box.textContent = '积分最近到期：' + accountName(best.account) + ' · ' +
+      formatShortTime(best.at) + ' · ' + creditsText + ' 积分';
+    box.title = '最近到期账号：' + accountName(best.account) + '（' +
+      formatTime(best.at) + ' 到期，' + creditsText + ' 积分' +
+      (urgent ? '，建议优先使用' : '') + '）';
+    box.className = 'local-chip' + (urgent ? ' warn' : '');
+    box.hidden = false;
+    syncLocalMeta();
+  }
+
   function disarmRemove() {
     if (state.removeTimer) {
       clearTimeout(state.removeTimer);
@@ -241,13 +382,6 @@
       if (account.uid) {
         parts.push('uid ' + maskUid(account.uid));
       }
-      if (account.expires_at) {
-        var expired = account.expires_at * 1000 < Date.now();
-        parts.push((expired ? '已过期 ' : '到期 ') +
-          formatTime(account.expires_at));
-      } else {
-        parts.push('到期时间未知');
-      }
       if (account.realm === 'global') {
         parts.push('国际版');
       }
@@ -259,6 +393,15 @@
       sub.textContent = parts.join(' · ');
       sub.title = sub.textContent;
       info.appendChild(sub);
+
+      var expiry = expiryState(account);
+      if (expiry) {
+        var expiryEl = document.createElement('div');
+        expiryEl.className = 'account-expiry ' + expiry.level;
+        expiryEl.textContent = expiry.text;
+        expiryEl.title = expiry.title || expiry.text;
+        info.appendChild(expiryEl);
+      }
 
       if (account.error) {
         var err = document.createElement('div');
@@ -293,6 +436,7 @@
       row.appendChild(remove);
       list.appendChild(row);
     });
+    renderLocalNearestExpiry();
     updateCreditsButton();
   }
 
@@ -356,6 +500,9 @@
       state.credits = data.credits || {};
       state.creditsLoading = false;
       renderAccounts();
+      if (el('local-overlay') && !el('local-overlay').hidden) {
+        renderLocalTargets();
+      }
       if (state.creditsForcePending) {
         state.creditsForcePending = false;
         loadCredits(true);
@@ -385,19 +532,48 @@
     box.hidden = !message;
   }
 
-  function localCurrentText(target) {
+  function renderLocalShared() {
+    var box = el('local-shared');
+    if (!box) {
+      return;
+    }
+    var shared = state.local.shared;
+    if (!shared) {
+      box.hidden = true;
+      box.textContent = '';
+      syncLocalMeta();
+      return;
+    }
+    var wb = shared.workbuddy_sessions || 0;
+    var cb = shared.codebuddy_conversations || 0;
+    var mem = shared.memory_lines || 0;
+    box.textContent = '对话 ' + wb + '/' + cb + ' · 记忆 ' + mem + ' 行';
+    box.title = '已共享：WorkBuddy 对话 ' + wb + ' 条、CodeBuddy 对话 ' +
+      cb + ' 条、记忆 ' + mem + ' 行';
+    box.hidden = false;
+    syncLocalMeta();
+  }
+
+  function syncLocalMeta() {
+    var meta = el('local-meta');
+    if (!meta) {
+      return;
+    }
+    var shared = el('local-shared');
+    var expiry = el('local-expiry');
+    meta.hidden = !((shared && !shared.hidden) || (expiry && !expiry.hidden));
+  }
+
+  function localCurrentShort(target) {
     if (!target.exists) {
-      return '未登录';
+      return {text: '未登录', missing: true};
     }
     if (target.error) {
-      return target.error;
+      return {text: '', missing: false};
     }
     var name = target.matched_name || target.nickname ||
       (target.uid ? target.uid.slice(0, 8) : '未知账号');
-    if (target.uid) {
-      return name + ' · uid ' + maskUid(target.uid);
-    }
-    return name;
+    return {text: '当前 ' + name, missing: false};
   }
 
   function renderLocalTargets() {
@@ -422,22 +598,61 @@
 
       var head = document.createElement('div');
       head.className = 'local-head';
+      var title = document.createElement('div');
+      title.className = 'local-title';
+
       var name = document.createElement('span');
       name.className = 'local-name';
       name.textContent = target.name;
-      var run = document.createElement('span');
-      run.className = 'local-run' + (target.running ? ' on' : '');
-      run.textContent = target.running ? '运行中' : '未运行';
-      head.appendChild(name);
-      head.appendChild(run);
+      title.appendChild(name);
 
-      var sub = document.createElement('div');
-      sub.className = 'local-sub';
-      sub.textContent = '当前：' + localCurrentText(target);
-      sub.title = target.path || '';
+      if (target.running) {
+        var run = document.createElement('span');
+        run.className = 'local-run';
+        run.textContent = '运行中';
+        title.appendChild(run);
+      }
 
+      var current = localCurrentShort(target);
+      var currentEl = document.createElement('span');
+      currentEl.className = 'local-current' + (current.missing ? ' missing' : '');
+      currentEl.textContent = current.text;
+      currentEl.title = [target.nickname, target.uid, target.path].filter(Boolean).join(' · ');
+      if (current.text) {
+        title.appendChild(currentEl);
+      }
+      head.appendChild(title);
+
+      if (!target.error) {
+        var tools = document.createElement('div');
+        tools.className = 'local-tools';
+
+        var importButton = document.createElement('button');
+        importButton.type = 'button';
+        importButton.className = 'local-tool';
+        importButton.textContent = '导入当前';
+        importButton.title = '把本机当前登录导入为可切换账号';
+        importButton.disabled = state.local.busy || !target.exists;
+        importButton.addEventListener('click', function () {
+          importLocal(target);
+        });
+
+        var restoreButton = document.createElement('button');
+        restoreButton.type = 'button';
+        restoreButton.className = 'local-tool';
+        restoreButton.textContent = '回滚';
+        restoreButton.title = target.backups ?
+          ('回滚到上次备份（共 ' + target.backups + ' 份备份）') : '暂无备份';
+        restoreButton.disabled = state.local.busy || !target.backups;
+        restoreButton.addEventListener('click', function () {
+          restoreLocal(target);
+        });
+
+        tools.appendChild(importButton);
+        tools.appendChild(restoreButton);
+        head.appendChild(tools);
+      }
       item.appendChild(head);
-      item.appendChild(sub);
 
       if (target.exists && target.error) {
         var err = document.createElement('div');
@@ -447,13 +662,6 @@
       }
 
       if (!target.error) {
-        if (!target.exists) {
-          var missing = document.createElement('div');
-          missing.className = 'hint local-missing';
-          missing.textContent = '当前未登录，可直接切换到下面任意已保存账号。';
-          item.appendChild(missing);
-        }
-
         var row = document.createElement('div');
         row.className = 'local-row';
 
@@ -463,8 +671,10 @@
         state.accounts.forEach(function (account) {
           var option = document.createElement('option');
           option.value = account.file;
+          var expiryLabel = expiryOptionLabel(account);
           option.textContent = accountName(account) +
-            (account.file === target.matched_file ? '（当前）' : '');
+            (account.file === target.matched_file ? '（当前）' : '') +
+            (expiryLabel ? ' · ' + expiryLabel : '');
           if (account.file === target.matched_file) {
             option.selected = true;
           }
@@ -479,7 +689,7 @@
 
         var switchButton = document.createElement('button');
         switchButton.type = 'button';
-        switchButton.className = 'primary tiny';
+        switchButton.className = 'primary tiny local-switch';
         switchButton.textContent = state.local.busy ? '处理中' : '切换';
         switchButton.disabled = state.running || state.local.busy ||
           !state.accounts.length;
@@ -490,37 +700,6 @@
         row.appendChild(select);
         row.appendChild(switchButton);
         item.appendChild(row);
-
-        var tools = document.createElement('div');
-        tools.className = 'local-row local-tools';
-
-        var importButton = document.createElement('button');
-        importButton.type = 'button';
-        importButton.className = 'ghost tiny';
-        importButton.textContent = '导入本机账号';
-        importButton.disabled = state.local.busy || !target.exists;
-        importButton.addEventListener('click', function () {
-          importLocal(target);
-        });
-
-        var restoreButton = document.createElement('button');
-        restoreButton.type = 'button';
-        restoreButton.className = 'ghost tiny';
-        restoreButton.textContent = '回滚上次';
-        restoreButton.disabled = state.local.busy || !target.backups;
-        restoreButton.addEventListener('click', function () {
-          restoreLocal(target);
-        });
-
-        var backupHint = document.createElement('span');
-        backupHint.className = 'hint local-backup';
-        backupHint.textContent = target.backups ?
-          ('备份 ' + target.backups + ' 份') : '暂无备份';
-
-        tools.appendChild(importButton);
-        tools.appendChild(restoreButton);
-        tools.appendChild(backupHint);
-        item.appendChild(tools);
       }
 
       list.appendChild(item);
@@ -530,12 +709,16 @@
   function loadLocalTargets() {
     return api('/api/local/targets').then(function (data) {
       state.local.targets = data.targets || [];
+      state.local.shared = data.shared || null;
       state.local.loading = false;
       renderLocalTargets();
+      renderLocalShared();
+      renderLocalNearestExpiry();
     }, function (e) {
       state.local.loading = false;
       showLocalStatus('读取本机登录失败：' + e.message, true);
       renderLocalTargets();
+      renderLocalShared();
     });
   }
 
@@ -547,7 +730,10 @@
     showLocalStatus('', false);
     show(el('local-overlay'));
     state.local.loading = true;
+    state.local.shared = null;
     renderLocalTargets();
+    renderLocalShared();
+    renderLocalNearestExpiry();
     loadLocalTargets();
   }
 
@@ -599,10 +785,16 @@
       }
     });
     var label = account ? accountName(account) : file;
-    var message = '将本机「' + target.name + '」切换为「' + label +
-      '」？当前登录会先备份，可在本机账号里回滚。';
+    var message;
+    if (target.product === 'codebuddy') {
+      message = 'CodeBuddy CLI 与桌面端将一起切换为「' + label +
+        '」，并先备份当前登录与数据。';
+    } else {
+      message = '将「' + target.name + '」切换为「' + label +
+        '」，并先备份当前登录与数据。';
+    }
     if (target.running) {
-      message += ' 客户端运行中，切换后会自动重启。';
+      message += ' 客户端会自动重启。';
     }
     askLocal(message, function () {
       runLocalAction('/api/local/switch',
@@ -611,15 +803,15 @@
   }
 
   function importLocal(target) {
-    askLocal('把本机「' + target.name + '」当前的登录导入为可切换账号？' +
-      '不会改变本机登录状态。', function () {
+    askLocal('把当前本机登录导入为可切换账号？不会改变登录状态。',
+      function () {
         runLocalAction('/api/local/import', {target: target.id});
       });
   }
 
   function restoreLocal(target) {
-    askLocal('回滚本机「' + target.name + '」到上一次备份？' +
-      '客户端运行中会自动重启生效。', function () {
+    askLocal('回滚「' + target.name + '」到上次备份？登录、会话与记忆会一起还原。',
+      function () {
         runLocalAction('/api/local/restore', {target: target.id});
       });
   }

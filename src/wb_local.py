@@ -1,13 +1,16 @@
 """本机客户端登录态切换。
 
-WorkBuddy 桌面端与 CodeBuddy CLI 都把登录会话存在同一个目录：
+WorkBuddy 桌面端、CodeBuddy CLI 与 CodeBuddy 桌面端都把登录会话存在同一个目录：
 
     %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\
-        workbuddy-desktop.info            WorkBuddy 桌面端
-        Tencent-Cloud.coding-copilot.info CodeBuddy CLI
+        workbuddy-desktop.info                       WorkBuddy 桌面端
+        Tencent-Cloud.coding-copilot.info            CodeBuddy CLI
+        Tencent-Cloud.genie-ide-cn@codebuddycn.info  CodeBuddy 桌面端
 
 本模块负责在项目账号与这些本机会话之间切换：读取当前身份、备份、
 按目标客户端的格式写入会话、回滚，以及把本机会话导入账号目录。
+CodeBuddy CLI 与桌面端共用本地数据目录，切换时强制两端一起换到同一账号；
+历史会话归属与 WorkBuddy 共享记忆由 wb_shared 同步，切换前一并快照。
 
 只做本机文件的读写，不发任何网络请求（账号资料由 wb_tencent 提供）。
 """
@@ -21,8 +24,14 @@ import tempfile
 import time
 import uuid
 
+try:
+    import winreg
+except ImportError:  # pragma: no cover - 非 Windows 平台
+    winreg = None
+
 import signin
 import wb_accounts
+import wb_shared
 import wb_tencent
 
 AUTH_SUBDIR = ("CodeBuddyExtension", "Data", "Public", "auth")
@@ -49,6 +58,16 @@ TARGETS = (
         "domain": "www.codebuddy.cn",
         "processes": (),
         "restartable": False,
+    },
+    {
+        "id": "codebuddy-desktop",
+        "name": "CodeBuddy 桌面端",
+        "file": "Tencent-Cloud.genie-ide-cn@codebuddycn.info",
+        "product": "codebuddy",
+        "domain": "www.codebuddy.cn",
+        "processes": ("CodeBuddy CN.exe",),
+        "restartable": True,
+        "session_format": "genie-ide",
     },
 )
 
@@ -116,6 +135,11 @@ def get_target(target_id):
         if target["id"] == target_id:
             return target
     raise LocalError("未知的本机客户端")
+
+
+def _family_members(target):
+    product = target.get("product")
+    return [item for item in TARGETS if item.get("product") == product]
 
 
 def _read_json(path):
@@ -239,15 +263,104 @@ def stop_target(target):
     return True, ""
 
 
-def start_target(target):
-    """启动目标客户端，返回 (是否启动, 说明)。"""
+def _registry_codebuddy_desktop_exe():
+    if sys.platform != "win32" or winreg is None:
+        return None
+    roots = (
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    )
+    exe_names = ("CodeBuddy CN.exe", "CodeBuddy.exe")
+
+    def resolve(value):
+        raw = signin._clean_registry_path(value)
+        if not raw:
+            return None
+        if os.path.isfile(raw) and raw.lower().endswith(".exe"):
+            return raw
+        for directory in (raw, os.path.dirname(raw)):
+            for name in exe_names:
+                candidate = os.path.join(directory, name)
+                if os.path.isfile(candidate):
+                    return candidate
+        return None
+
+    for hive, subkey in roots:
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                for i in range(winreg.QueryInfoKey(key)[0]):
+                    try:
+                        name = winreg.EnumKey(key, i)
+                        with winreg.OpenKey(key, name) as sub:
+                            try:
+                                display = winreg.QueryValueEx(sub, "DisplayName")[0]
+                            except OSError:
+                                continue
+                            if not isinstance(display, str):
+                                continue
+                            low = display.lower()
+                            if "codebuddy" not in low:
+                                continue
+                            if any(word in low for word in ("extension", "manager", "cli")):
+                                continue
+                            for field in ("DisplayIcon", "InstallLocation"):
+                                try:
+                                    value = winreg.QueryValueEx(sub, field)[0]
+                                except OSError:
+                                    continue
+                                candidate = resolve(value)
+                                if candidate:
+                                    return os.path.abspath(candidate)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return None
+
+
+def _find_codebuddy_desktop_exe():
+    override = os.environ.get("CODEBUDDY_IDE_EXE")
+    if override:
+        path = os.path.abspath(os.path.expanduser(override))
+        if os.path.isfile(path):
+            return path
+    found = _registry_codebuddy_desktop_exe()
+    if found:
+        return found
+    home = os.path.expanduser("~")
+    local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    candidates = [
+        os.path.join(local, "Programs", "CodeBuddy CN", "CodeBuddy CN.exe"),
+    ]
+    for env_name in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env_name)
+        if base:
+            candidates.append(
+                os.path.join(base, "CodeBuddy CN", "CodeBuddy CN.exe"))
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _find_target_exe(target):
+    if target["id"] == "codebuddy-desktop":
+        return _find_codebuddy_desktop_exe()
     try:
-        exe = signin.find_workbuddy_launcher()
+        return signin.find_workbuddy_launcher()
     except signin.AuthError:
         try:
-            exe = signin.find_workbuddy_runtime()
+            return signin.find_workbuddy_runtime()
         except signin.AuthError:
-            return False, "未找到 WorkBuddy 可执行文件，请手动启动"
+            return None
+
+
+def start_target(target):
+    """启动目标客户端，返回 (是否启动, 说明)。"""
+    exe = _find_target_exe(target)
+    if not exe:
+        return False, "未找到 %s 可执行文件，请手动启动" % target["name"]
     flags = 0
     if os.name == "nt":
         flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -291,13 +404,14 @@ def _saved_by_uid(uid, accounts_dir):
 
 
 def snapshot(accounts_dir=None):
-    """返回两个本机客户端的当前登录状态，供窗口展示。"""
+    """返回本机客户端当前登录状态与共享状态，供窗口展示。"""
     out = []
     for target in TARGETS:
         path = target_path(target)
         item = {
             "id": target["id"],
             "name": target["name"],
+            "product": target.get("product") or "",
             "path": path,
             "exists": os.path.isfile(path),
             "uid": "",
@@ -329,7 +443,40 @@ def snapshot(accounts_dir=None):
     return out
 
 
-def list_backups(target_id):
+def _record_root(family):
+    return os.path.join(backup_root(), "switches", family)
+
+
+def _list_records(family):
+    root = _record_root(family)
+    if not os.path.isdir(root):
+        return []
+    out = []
+    for name in os.listdir(root):
+        directory = os.path.join(root, name)
+        meta_path = os.path.join(directory, "meta.json")
+        if not os.path.isdir(directory) or not os.path.isfile(meta_path):
+            continue
+        try:
+            meta = _read_json(meta_path)
+            stat = os.stat(meta_path)
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(meta, dict):
+            continue
+        out.append({
+            "file": name,
+            "path": directory,
+            "time": str(meta.get("time") or name[:15]),
+            "mtime": float(meta.get("created_at") or stat.st_mtime),
+            "meta": meta,
+            "legacy": False,
+        })
+    out.sort(key=lambda item: item["mtime"], reverse=True)
+    return out
+
+
+def _list_legacy_backups(target_id):
     base = backup_root()
     if not os.path.isdir(base):
         return []
@@ -345,27 +492,120 @@ def list_backups(target_id):
             continue
         stamp = name[len(prefix):-5]
         out.append({"file": name, "path": path, "time": stamp,
-                    "size": stat.st_size, "mtime": stat.st_mtime})
-    out.sort(key=lambda x: x["mtime"], reverse=True)
+                    "size": stat.st_size, "mtime": stat.st_mtime,
+                    "legacy": True})
+    out.sort(key=lambda item: item["mtime"], reverse=True)
     return out
 
 
-def _backup(target):
-    path = target_path(target)
-    if not os.path.isfile(path):
-        return None
-    base = os.path.join(backup_root())
-    os.makedirs(base, exist_ok=True)
+def list_backups(target_id):
+    target = get_target(target_id)
+    family = target.get("product") or target_id
+    out = _list_records(family)
+    out.extend(_list_legacy_backups(target["id"]))
+    out.sort(key=lambda item: item["mtime"], reverse=True)
+    return out
+
+
+def _prune_records(family):
+    for old in _list_records(family)[BACKUP_KEEP:]:
+        shutil.rmtree(old["path"], ignore_errors=True)
+
+
+def _create_record(family, target_id, filename, uid, nickname):
+    """切换前快照：登录文件 + 会话索引数据库 + 记忆/人格档案。"""
+    members = [t for t in TARGETS if t.get("product") == family]
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    name = "%s-%s-%s.json" % (target["id"], stamp, uuid.uuid4().hex[:6])
-    dest = os.path.join(base, name)
-    shutil.copy2(path, dest)
-    for old in list_backups(target["id"])[BACKUP_KEEP:]:
-        try:
-            os.unlink(old["path"])
-        except OSError:
-            pass
-    return dest
+    record_id = "%s-%s" % (stamp, uuid.uuid4().hex[:6])
+    record_dir = os.path.join(_record_root(family), record_id)
+    os.makedirs(record_dir, exist_ok=True)
+    try:
+        members_meta = []
+        for member in members:
+            path = target_path(member)
+            existed = os.path.isfile(path)
+            backup_name = ""
+            if existed:
+                backup_name = "auth/%s.info" % member["id"]
+                dest = os.path.join(record_dir, backup_name)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copy2(path, dest)
+            members_meta.append({
+                "id": member["id"],
+                "path": path,
+                "existed": existed,
+                "backup": backup_name,
+            })
+        data_meta = wb_shared.snapshot_product(family, record_dir)
+        meta = {
+            "id": record_id,
+            "family": family,
+            "target_id": target_id,
+            "account_file": filename,
+            "uid": uid,
+            "nickname": nickname,
+            "time": stamp,
+            "created_at": time.time(),
+            "members": members_meta,
+            "data": data_meta,
+        }
+        _atomic_write_json(os.path.join(record_dir, "meta.json"), meta)
+    except Exception as e:  # noqa: BLE001
+        shutil.rmtree(record_dir, ignore_errors=True)
+        raise LocalError(
+            "切换前备份失败（%s: %s），已放弃切换" % (type(e).__name__, e)) from e
+    _prune_records(family)
+    return {"file": record_id, "path": record_dir, "time": stamp,
+            "mtime": meta["created_at"], "meta": meta, "legacy": False}
+
+
+def _apply_record(record):
+    """按切换记录还原数据与登录文件。调用前需确保客户端已停止。"""
+    meta = record.get("meta") or {}
+    wb_shared.restore_product(
+        str(meta.get("family") or ""), record["path"],
+        meta.get("data") or {})
+    for item in meta.get("members") or []:
+        path = str(item.get("path") or "")
+        if not path:
+            continue
+        if item.get("existed"):
+            backup_path = os.path.join(record["path"], str(item.get("backup") or ""))
+            with open(backup_path, "rb") as fh:
+                data = fh.read()
+            _retire_logout_marker(path)
+            _atomic_write_bytes(path, data)
+        elif os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _stop_running_members(members, action):
+    stopped = []
+    for member in members:
+        if not member.get("restartable") or not _is_running(member):
+            continue
+        ok, message = stop_target(member)
+        if not ok:
+            for started in stopped:
+                start_target(started)
+            raise LocalError(message + "，已放弃" + action)
+        stopped.append(member)
+    return stopped
+
+
+def _restart_members(stopped):
+    restarted = []
+    failed = []
+    for member in stopped:
+        ok, note = start_target(member)
+        if ok:
+            restarted.append(member)
+        else:
+            failed.append((member, note))
+    return restarted, failed
 
 
 def _decrypt_field(value):
@@ -507,6 +747,20 @@ def _build_session(target, filename, accounts_dir):
                     item.setdefault(key, value)
                 break
 
+    if target.get("session_format") == "genie-ide":
+        profile = dict(profile)
+        profile.setdefault("id", str(profile.get("uid") or uid))
+        profile.setdefault("label", str(profile.get("nickname") or ""))
+        enriched = []
+        for item in normalized:
+            item = dict(item)
+            item.setdefault("id", str(item.get("uid") or ""))
+            item.setdefault("label", str(item.get("nickname") or ""))
+            if profile.get("avatarUrl"):
+                item.setdefault("avatarUrl", profile["avatarUrl"])
+            enriched.append(item)
+        normalized = enriched
+
     try:
         expires_at = int(auth.get("expiresAt") or 0)
     except (TypeError, ValueError):
@@ -529,6 +783,7 @@ def _build_session(target, filename, accounts_dir):
         except Exception:  # noqa: BLE001
             existing_domain = ""
 
+    auth_domain = existing_domain or target["domain"]
     session = {
         "account": profile,
         "auth": {
@@ -538,7 +793,7 @@ def _build_session(target, filename, accounts_dir):
             "refreshExpiresIn": DEFAULT_REFRESH_DAYS * 86400,
             "tokenType": "Bearer",
             "sessionState": str(uuid.uuid4()),
-            "domain": existing_domain or target["domain"],
+            "domain": auth_domain,
             "lastRefreshTime": now_ms,
             "expiresAt": expires_at * 1000,
             "refreshExpiresAt": refresh_expires_at,
@@ -547,6 +802,17 @@ def _build_session(target, filename, accounts_dir):
     }
     if target.get("product") == "workbuddy":
         session["allAccounts"] = normalized
+    if target.get("session_format") == "genie-ide":
+        # CodeBuddy 桌面端登录文件带有旧版顶层字段与 converted 标记，一并写入
+        session.update({
+            "id": "Tencent-Cloud.genie-ide-cn",
+            "token": access_token,
+            "refreshToken": refresh_token,
+            "expiresAt": expires_at * 1000,
+            "domain": auth_domain,
+            "accessToken": access_token,
+            "converted": True,
+        })
     return session
 
 
@@ -570,102 +836,146 @@ def _sync_current(target, accounts_dir):
 
 
 def switch(target_id, filename, accounts_dir=None, restart=True):
-    """把本机客户端切换到指定账号，失败时自动回滚。"""
+    """把本机客户端切换到指定账号，失败时自动回滚。
+
+    WorkBuddy 单独切换；CodeBuddy CLI 与 CodeBuddy 桌面端共用一份本地数据，
+    切换任意一端都会同时把两端登录文件与本地会话归属切到同一账号。
+    """
     target = get_target(target_id)
-    path = target_path(target)
-    previous = None
-    if os.path.isfile(path):
-        with open(path, "rb") as fh:
-            previous = fh.read()
-    _sync_current(target, accounts_dir)
+    family = target.get("product") or target_id
+    members = _family_members(target)
+    for member in members:
+        _sync_current(member, accounts_dir)
 
-    session = _build_session(target, filename, accounts_dir)
-    backup = None
-    if previous is not None:
-        backup = _backup(target)
+    built = []
+    for member in members:
+        built.append((member, _build_session(member, filename, accounts_dir)))
+    primary = built[0][1]
+    uid = str(primary["account"].get("uid") or "")
+    nickname = primary["account"].get("nickname") or uid[:8]
 
-    # 先关客户端再写：运行中的客户端退出时会把自己的旧会话刷回文件，
-    # 先写后关会被它覆盖。用户已确认可以接受自动重启。
-    was_running = _is_running(target)
-    if restart and was_running:
-        ok, message = stop_target(target)
-        if not ok:
-            raise LocalError(message + "，已放弃切换")
-
+    running_members = [m for m in members if m.get("restartable") and _is_running(m)]
+    stopped = []
+    if restart:
+        stopped = _stop_running_members(members, "切换")
+    record = None
     try:
-        _retire_logout_marker(path)
-        _atomic_write_json(path, session)
-        raw = _read_json(path)
-        account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
-        if str(account.get("uid") or "") != str(session["account"].get("uid") or ""):
-            raise LocalError("写入后校验失败，账号未切换成功")
-    except Exception:
-        try:
-            if previous is not None:
-                _atomic_write_bytes(path, previous)
-            elif os.path.exists(path):
-                os.unlink(path)
-        except OSError:
-            pass
-        if restart and was_running:
-            start_target(target)
-        raise
+        record = _create_record(family, target_id, filename, uid, nickname)
+        wb_shared.project_account(family, uid)
+        for member, session in built:
+            path = target_path(member)
+            _retire_logout_marker(path)
+            _atomic_write_json(path, session)
+            raw = _read_json(path)
+            account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
+            if str(account.get("uid") or "") != str(session["account"].get("uid") or ""):
+                raise LocalError("写入后校验失败，账号未切换成功")
+    except Exception as e:  # noqa: BLE001
+        rollback_note = ""
+        if record is not None:
+            try:
+                _apply_record(record)
+            except Exception as rollback_err:  # noqa: BLE001
+                rollback_note = "；自动回滚失败（%s: %s），备份保存在 %s" % (
+                    type(rollback_err).__name__, rollback_err, record["path"])
+        for member in stopped:
+            start_target(member)
+        if isinstance(e, LocalError):
+            message = str(e)
+        else:
+            message = "切换失败（%s: %s）" % (type(e).__name__, e)
+        raise LocalError(message + rollback_note) from e
 
-    restarted = False
-    restart_note = ""
-    if restart and was_running:
-        restarted, restart_note = start_target(target)
-        if restarted:
-            restart_note = "已自动重启 %s" % target["name"]
+    restarted = []
+    failed_restart = []
+    if restart and stopped:
+        restarted, failed_restart = _restart_members(stopped)
 
-    nickname = session["account"].get("nickname") or str(session["account"].get("uid") or "")[:8]
-    message = "已将 %s 切换为 %s" % (target["name"], nickname)
-    if restart_note:
-        message += "；" + restart_note
-    elif not was_running:
-        message += "；客户端下次启动生效"
-    else:
-        message += "；客户端正在运行，已写入会话文件"
+    names = "、".join(member["name"] for member in members)
+    message = "已切换 %s → %s" % (names, nickname)
+    notes = []
+    if restarted:
+        notes.append("已重启 " + "、".join(m["name"] for m in restarted))
+    for member, note in failed_restart:
+        notes.append(note or ("%s 未能自动重启，请手动启动" % member["name"]))
+    if not notes:
+        if running_members:
+            notes.append("已写入登录，重启客户端后生效")
+        else:
+            notes.append("下次启动生效")
+    message += "；" + "；".join(notes)
     return {
         "ok": True,
         "message": message,
-        "restarted": restarted,
-        "backup": backup or "",
+        "restarted": bool(restarted),
+        "backup": record["path"] if record else "",
         "target": target["id"],
+        "restart_failed": [m["name"] for m, _note in failed_restart],
     }
 
 
-def restore(target_id, accounts_dir=None):
-    """回滚到该客户端最近一次备份。"""
-    target = get_target(target_id)
-    _sync_current(target, accounts_dir)
-    backups = list_backups(target_id)
-    if not backups:
-        raise LocalError("没有可回滚的备份")
-    backup = backups[0]
+def _restore_legacy(target, backup):
+    """旧版仅含登录文件的备份：只恢复登录。"""
     with open(backup["path"], "rb") as fh:
         data = fh.read()
     path = target_path(target)
-    was_running = _is_running(target)
+    was_running = bool(target.get("restartable") and _is_running(target))
     if was_running:
         ok, note = stop_target(target)
         if not ok:
             raise LocalError(note + "，已放弃回滚")
     _retire_logout_marker(path)
     _atomic_write_bytes(path, data)
-
     restarted = False
     restart_note = ""
     if was_running:
-        restarted, _note = start_target(target)
+        restarted, note = start_target(target)
         if restarted:
             restart_note = "已自动重启 %s" % target["name"]
         else:
-            restart_note = "请手动启动 %s" % target["name"]
-    message = "已回滚 %s 到备份 %s" % (target["name"], backup["time"])
+            restart_note = note or ("请手动启动 %s" % target["name"])
+    message = "已回滚 %s → 旧版备份 %s（仅登录）" % (
+        target["name"], backup["time"])
     if restart_note:
         message += "；" + restart_note
     return {"ok": True, "message": message, "restarted": restarted,
+            "backup": backup["path"]}
+
+
+def restore(target_id, accounts_dir=None):
+    """回滚到该客户端最近一次备份（含登录、会话归属与共享记忆）。"""
+    target = get_target(target_id)
+    family = target.get("product") or target_id
+    members = _family_members(target)
+    for member in members:
+        _sync_current(member, accounts_dir)
+    backups = list_backups(target_id)
+    if not backups:
+        raise LocalError("没有可回滚的备份")
+    backup = backups[0]
+    if backup.get("legacy"):
+        return _restore_legacy(target, backup)
+
+    stopped = _stop_running_members(members, "回滚")
+    try:
+        _apply_record(backup)
+    except Exception as e:  # noqa: BLE001
+        for member in stopped:
+            start_target(member)
+        if isinstance(e, LocalError):
+            raise
+        raise LocalError("回滚失败（%s: %s）" % (type(e).__name__, e)) from e
+
+    restarted, failed = _restart_members(stopped)
+    names = "、".join(member["name"] for member in members)
+    message = "已回滚 %s → 备份 %s" % (names, backup["time"])
+    if restarted:
+        message += "；已自动重启 " + "、".join(m["name"] for m in restarted)
+    elif failed:
+        message += "；" + "；".join(
+            note or ("请手动启动 %s" % member["name"])
+            for member, note in failed)
+    return {"ok": True, "message": message, "restarted": bool(restarted),
             "backup": backup["path"]}
 
 

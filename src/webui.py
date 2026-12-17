@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import signin
 import wb_accounts
 import wb_local
+import wb_shared
 import wb_tencent
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -189,7 +190,10 @@ class UISession(object):
 
     def local_snapshot(self):
         with self.local_lock:
-            return {"targets": wb_local.snapshot(self.accounts_dir)}
+            return {
+                "targets": wb_local.snapshot(self.accounts_dir),
+                "shared": wb_shared.summary(),
+            }
 
     def _ensure_idle(self, message):
         with self.run_lock:

@@ -9,8 +9,8 @@
 <body>
   <div class="panel">
     <header class="header">
-      <h1>WorkBuddy多账号签到</h1>
-      <p class="subtitle">添加账号 · 一键签到 · 自动续期 · 本地切换</p>
+      <h1>WorkBuddy多账号管理面板</h1>
+      <p class="subtitle"> 一键签到 · 本地切换 · 回话同步 · 自动续期 </p>
     </header>
 
     <main class="stage">
@@ -97,7 +97,10 @@
   <div id="local-overlay" class="overlay" hidden>
     <div class="card modal local-modal" role="dialog" aria-modal="true" aria-labelledby="local-title">
       <h2 id="local-title" class="modal-title">本机客户端</h2>
-      <p class="subtitle modal-subtitle">把本机的 WorkBuddy / CodeBuddy 切换到已保存账号</p>
+      <div id="local-meta" class="local-meta" hidden>
+        <span id="local-shared" class="local-chip" hidden></span>
+        <span id="local-expiry" class="local-chip" hidden></span>
+      </div>
 
       <div id="local-list" class="local-list"></div>
 
@@ -113,9 +116,9 @@
       <div id="local-error" class="error" role="alert" hidden></div>
 
       <div class="button-row modal-actions">
-        <button id="btn-local-close" class="ghost" type="button">关闭</button>
+        <button id="btn-local-close" class="ghost small" type="button">关闭</button>
       </div>
-      <p class="hint center">切换前会自动备份当前登录，可随时回滚；客户端运行中会自动重启生效。</p>
+      <p class="local-note">切换账号会同步历史对话和记忆；WorkBuddy 与 CodeBuddy 相互独立，分别切换。</p>
     </div>
   </div>
 
