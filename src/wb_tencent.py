@@ -192,7 +192,8 @@ def refresh_token(auth, uid="", enterprise_id="", device_token=""):
     auth = auth if isinstance(auth, dict) else {}
     refresh = str(auth.get("refreshToken") or "").strip()
     if not refresh:
-        return False, "该账号没有 refreshToken，需要重新登录", {}
+        return False, "该账号没有 refreshToken，需要重新登录", {
+            "failure": "missing_refresh"}
 
     headers = _headers(
         token=str(auth.get("accessToken") or ""),
@@ -205,22 +206,33 @@ def refresh_token(auth, uid="", enterprise_id="", device_token=""):
     try:
         status, body = _request(url, "POST", headers)
     except TencentError as e:
-        return False, "刷新异常：%s" % e, {}
+        return False, "刷新异常：%s" % e, {"failure": "network"}
 
     if status >= 400:
         if status == 429:
-            return False, "令牌刷新接口限流（HTTP 429），稍后重试", {}
-        return False, "刷新失败（HTTP %s），若反复失败需要重新登录" % status, {}
+            return False, "令牌刷新接口限流（HTTP 429），稍后重试", {
+                "failure": "rate_limited", "status": status}
+        if status in (401, 403):
+            return False, "刷新失败（HTTP %s），需要重新登录" % status, {
+                "failure": "rejected", "status": status}
+        if status >= 500:
+            return False, "令牌刷新接口异常（HTTP %s），稍后重试" % status, {
+                "failure": "server", "status": status}
+        return False, "刷新失败（HTTP %s），若反复失败需要重新登录" % status, {
+            "failure": "http", "status": status}
 
     code, data = _envelope(status, body)
     if code != 0:
-        return False, "刷新失败（code=%s），需要重新登录" % code, {}
+        failure = "rejected" if code in (401, 403) else "http"
+        return False, "刷新失败（code=%s），需要重新登录" % code, {
+            "failure": failure, "code": code}
     if not isinstance(data, dict):
-        return False, "刷新响应格式异常", {}
+        return False, "刷新响应格式异常", {"failure": "invalid_response"}
 
     access_token = str(data.get("accessToken") or "")
     if not access_token:
-        return False, "刷新响应里没有 accessToken，需要重新登录", {}
+        return False, "刷新响应里没有 accessToken，需要重新登录", {
+            "failure": "invalid_response"}
 
     out = {"access_token": access_token}
     new_refresh = str(data.get("refreshToken") or "")
@@ -333,13 +345,27 @@ def _package_remain(item):
     return _num(item, "CapacityRemain")
 
 
-def _credit_fail(message, expired=False):
+def _credit_fail(message, expired=False, error_kind="unknown", http_status=0,
+                 code=0, auth_suspect=False, detail=""):
+    try:
+        code_int = int(code or 0)
+    except (TypeError, ValueError):
+        code_int = 0
+    try:
+        status_int = int(http_status or 0)
+    except (TypeError, ValueError):
+        status_int = 0
     return {
         "ok": False,
         "credits": None,
         "unlimited": False,
         "expired": bool(expired),
         "message": str(message),
+        "error_kind": str(error_kind or "unknown"),
+        "http_status": status_int,
+        "code": code_int,
+        "auth_suspect": bool(auth_suspect),
+        "detail": str(detail or ""),
         "expiring_at": 0,
         "expiring_credits": 0,
         "expiry_known": False,
@@ -353,6 +379,11 @@ def _credit_success(credits, message="查询成功", **extra):
         "unlimited": False,
         "expired": False,
         "message": str(message),
+        "error_kind": "",
+        "http_status": 0,
+        "code": 0,
+        "auth_suspect": False,
+        "detail": "",
         "expiring_at": 0,
         "expiring_credits": 0,
         "expiry_known": False,
@@ -428,21 +459,48 @@ def _expiry_from_accounts(accounts, now=None):
     }
 
 
+def _status_tag(status, code):
+    parts = []
+    if status:
+        parts.append("HTTP %s" % status)
+    if code and code != status:
+        parts.append("code %s" % code)
+    return " / ".join(parts)
+
+
 def _credit_error(status, code, body):
-    if status in (401, 403) or code in (401, 403):
-        return _credit_fail("登录状态已失效，请重新登录", expired=True)
     detail = ""
     if isinstance(body, dict):
         msg = body.get("msg") or body.get("message") or body.get("error")
         if isinstance(msg, str):
-            detail = msg.strip()[:120]
-    if code not in (0, status):
-        message = "查询失败（code=%s%s）" % (
-            code, "：%s" % detail if detail else "")
-    else:
-        message = "查询失败（HTTP %s%s）" % (
-            status, "：%s" % detail if detail else "")
-    return _credit_fail(message)
+            detail = msg.strip()[:160]
+    tag = _status_tag(status, code)
+    suffix = "：%s" % detail if detail else ""
+    if status == 401 or code == 401:
+        return _credit_fail(
+            "登录状态已失效，请重新登录（%s%s）" % (tag or "HTTP 401", suffix),
+            expired=True, error_kind="auth", http_status=status, code=code,
+            auth_suspect=True, detail=detail)
+    if status == 403 or code == 403:
+        return _credit_fail(
+            "接口拒绝访问（%s%s），可能权限不足或触发风控" % (
+                tag or "HTTP 403", suffix),
+            expired=False, error_kind="permission", http_status=status,
+            code=code, auth_suspect=True, detail=detail)
+    if status == 429 or code == 429:
+        return _credit_fail(
+            "请求过于频繁（%s%s），请稍后重试" % (tag or "HTTP 429", suffix),
+            expired=False, error_kind="rate_limit", http_status=status,
+            code=code, detail=detail)
+    if isinstance(status, int) and status >= 500:
+        return _credit_fail(
+            "积分服务异常（%s%s）" % (tag or "HTTP %s" % status, suffix),
+            expired=False, error_kind="server", http_status=status,
+            code=code, detail=detail)
+    return _credit_fail(
+        "查询失败（%s%s）" % (tag or "未知错误", suffix),
+        expired=False, error_kind="http", http_status=status, code=code,
+        detail=detail)
 
 
 def _fetch_credit_summary(base, headers, timeout):
@@ -462,7 +520,7 @@ def _fetch_credit_summary(base, headers, timeout):
 
     code, data = _envelope(status, body)
     if status in (401, 403) or code in (401, 403):
-        return _credit_fail("登录状态已失效，请重新登录", expired=True)
+        return _credit_error(status, code, body)
     if status == 404 or not (200 <= status < 300) or code != 0:
         return None
     if not isinstance(data, dict):
@@ -495,23 +553,28 @@ def _fetch_credit_summary(base, headers, timeout):
 def _fetch_personal_credits(base, paths, headers, timeout):
     """总积分取汇总接口，最近到期时间取积分包明细接口；明细失败不影响余额显示。"""
     summary = _fetch_credit_summary(base, headers, timeout)
-    if summary is not None and summary.get("expired"):
+    if summary is not None and not summary.get("ok"):
         return summary
 
     status = 0
     body = {}
-    for path in paths:
-        status, body = _request(
-            base + path, "POST", headers=headers,
-            payload=_credit_body(), timeout=timeout)
-        if status != 404:
-            break
+    try:
+        for path in paths:
+            status, body = _request(
+                base + path, "POST", headers=headers,
+                payload=_credit_body(), timeout=timeout)
+            if status != 404:
+                break
+    except TencentError:
+        if summary is not None:
+            return summary
+        raise
 
     code, data = _envelope(status, body)
     if status in (401, 403) or code in (401, 403):
         if summary is not None:
             return summary
-        return _credit_fail("登录状态已失效，请重新登录", expired=True)
+        return _credit_error(status, code, body)
     detail_ok = (200 <= status < 300) and code == 0
     accounts = _extract_accounts(data) if detail_ok else None
     expiry = {"expiring_at": 0, "expiring_credits": 0, "expiry_known": False}
@@ -525,7 +588,7 @@ def _fetch_personal_credits(base, paths, headers, timeout):
     if not detail_ok:
         return _credit_error(status, code, body)
     if accounts is None:
-        return _credit_fail("查询失败：响应结构无法识别")
+        return _credit_fail("查询失败：响应结构无法识别", error_kind="invalid_response")
     total = 0.0
     for item in accounts:
         if isinstance(item, dict) and _is_credit_unit(item):
@@ -539,11 +602,12 @@ def _fetch_enterprise_credits(base, headers, timeout):
         url, "POST", headers=headers, payload={}, timeout=timeout)
     code, data = _envelope(status, body)
     if status in (401, 403) or code in (401, 403):
-        return _credit_fail("登录状态已失效，请重新登录", expired=True)
+        return _credit_error(status, code, body)
     if not (200 <= status < 300) or code != 0:
         return _credit_error(status, code, body)
     if not isinstance(data, dict):
-        return _credit_fail("查询失败：响应结构无法识别")
+        return _credit_fail("查询失败：响应结构无法识别",
+                            error_kind="invalid_response")
 
     raw_limit = data.get("limitNum")
     if raw_limit is None:
@@ -551,18 +615,10 @@ def _fetch_enterprise_credits(base, headers, timeout):
     try:
         limit = float(raw_limit) if raw_limit is not None else 0.0
     except (TypeError, ValueError):
-        return _credit_fail("查询失败：企业额度字段异常")
+        return _credit_fail("查询失败：企业额度字段异常",
+                            error_kind="invalid_response")
     if limit < 0:
-        return {
-            "ok": True,
-            "credits": None,
-            "unlimited": True,
-            "expired": False,
-            "message": "企业额度不限量",
-            "expiring_at": 0,
-            "expiring_credits": 0,
-            "expiry_known": False,
-        }
+        return _credit_success(None, "企业额度不限量", unlimited=True)
     raw_used = data.get("credit")
     if raw_used is None:
         raw_used = data.get("used_num")
@@ -586,7 +642,7 @@ def fetch_credits(session, timeout=CREDIT_TIMEOUT):
     token = str(auth.get("accessToken") or "").strip()
     uid = str(account.get("uid") or "").strip()
     if not token or not uid:
-        return _credit_fail("账号缺少 uid 或 accessToken")
+        return _credit_fail("账号缺少 uid 或 accessToken", error_kind="local")
 
     realm = _realm_of(session)
     base = GLOBAL_BILLING_BASE if realm == "global" else CN_BILLING_BASE
@@ -606,6 +662,9 @@ def fetch_credits(session, timeout=CREDIT_TIMEOUT):
                  else ["/v2/billing/meter/get-user-resource"])
         return _fetch_personal_credits(base, paths, headers, timeout)
     except TencentError as e:
-        return _credit_fail(str(e))
+        message = str(e)
+        kind = "network" if ("网络" in message or "请求失败" in message) else "unknown"
+        return _credit_fail(message, error_kind=kind)
     except Exception as e:  # noqa: BLE001
-        return _credit_fail("查询异常（%s: %s）" % (type(e).__name__, e))
+        return _credit_fail("查询异常（%s: %s）" % (type(e).__name__, e),
+                            error_kind="unknown")

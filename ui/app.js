@@ -191,23 +191,44 @@
           title: result.message || ''
         };
       }
-      if (result.expired) {
-        return {
-          value: '需重登',
-          cls: 'warn',
-          title: result.message || '登录状态已失效'
-        };
+      var kind = result.error_kind || '';
+      var title = result.message || '积分查询失败';
+      if (result.expired || kind === 'auth') {
+        return {value: '需重登', cls: 'warn', title: title};
       }
-      return {
-        value: '—',
-        cls: 'muted',
-        title: result.message || '积分查询失败'
-      };
+      if (kind === 'permission') {
+        return {value: '权限受限', cls: 'issue', title: title};
+      }
+      if (kind === 'network') {
+        return {value: '网络异常', cls: 'muted', title: title};
+      }
+      if (kind === 'rate_limit') {
+        return {value: '限流', cls: 'muted', title: title};
+      }
+      if (kind === 'server') {
+        return {value: '服务异常', cls: 'muted', title: title};
+      }
+      if (kind === 'local') {
+        return {value: '读取失败', cls: 'muted', title: title};
+      }
+      return {value: '—', cls: 'muted', title: title};
     }
     if (state.creditsLoading) {
       return {value: '…', cls: 'muted', title: '正在查询积分'};
     }
     return {value: '—', cls: 'muted', title: '尚未查询'};
+  }
+
+  function creditErrorNote(account) {
+    var result = state.credits[account.file];
+    if (!result || result.ok) {
+      return null;
+    }
+    var message = result.message || '积分查询失败';
+    var kind = result.error_kind || (result.expired ? 'auth' : '');
+    var level = (result.expired || kind === 'auth' || kind === 'permission') ?
+      'urgent' : 'muted';
+    return {text: message, level: level, title: message};
   }
 
   function expiryState(account) {
@@ -403,6 +424,15 @@
         info.appendChild(expiryEl);
       }
 
+      var creditNote = creditErrorNote(account);
+      if (creditNote) {
+        var noteEl = document.createElement('div');
+        noteEl.className = 'account-expiry ' + creditNote.level;
+        noteEl.textContent = creditNote.text;
+        noteEl.title = creditNote.title;
+        info.appendChild(noteEl);
+      }
+
       if (account.error) {
         var err = document.createElement('div');
         err.className = 'account-err';
@@ -481,10 +511,8 @@
     if (state.running) {
       return;
     }
-    if (state.creditsLoading) {
-      if (force) {
-        state.creditsForcePending = true;
-      }
+    if (state.creditsLoading && !force) {
+      state.creditsForcePending = true;
       return;
     }
 
@@ -1085,7 +1113,8 @@
         el('login-status').textContent =
           (res.updated ? '已更新账号：' : '已添加账号：') + name;
         hide(el('login-error-box'));
-        loadAccounts();
+        state.credits = {};
+        loadAccounts(true);
         login.closeTimer = setTimeout(function () {
           closeLogin(false);
         }, 1000);

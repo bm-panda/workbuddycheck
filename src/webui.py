@@ -68,6 +68,32 @@ def _idle_run():
     }
 
 
+def _credit_error_result(message, kind="unknown", status=0, code=0, detail=""):
+    try:
+        status_int = int(status or 0)
+    except (TypeError, ValueError):
+        status_int = 0
+    try:
+        code_int = int(code or 0)
+    except (TypeError, ValueError):
+        code_int = 0
+    return {
+        "ok": False,
+        "credits": None,
+        "unlimited": False,
+        "expired": False,
+        "message": str(message),
+        "error_kind": str(kind or "unknown"),
+        "http_status": status_int,
+        "code": code_int,
+        "auth_suspect": False,
+        "detail": str(detail or ""),
+        "expiring_at": 0,
+        "expiring_credits": 0,
+        "expiry_known": False,
+    }
+
+
 class UISession(object):
     """窗口会话：账号、登录与运行状态都只存在内存里。"""
 
@@ -81,6 +107,7 @@ class UISession(object):
         self.credits_lock = threading.Lock()
         self.local_lock = threading.Lock()
         self.credits_cache = {}
+        self.credits_generation = 0
         self.login = None
         self.run = _idle_run()
         self.run_thread = None
@@ -112,6 +139,7 @@ class UISession(object):
 
     def invalidate_credits(self, filename=None):
         with self.credits_lock:
+            self.credits_generation += 1
             if filename:
                 self.credits_cache.pop(str(filename), None)
             else:
@@ -121,14 +149,76 @@ class UISession(object):
         try:
             session = signin.load_session_retry(item["path"])
         except Exception as e:  # noqa: BLE001
-            return {
+            return _credit_error_result(
+                "账号文件无法读取（%s: %s）" % (type(e).__name__, e),
+                kind="local")
+        result = wb_tencent.fetch_credits(session)
+        if result.get("ok") or result.get("unlimited"):
+            return result
+        if result.get("expired") or result.get("auth_suspect"):
+            return self._retry_credit_after_refresh(item, session, result)
+        return result
+
+    def _retry_credit_after_refresh(self, item, session, first_result):
+        """401/403 时先用 refreshToken 续期一次并重试；续期失败再区分原因。"""
+        auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
+        account = session.get("account") if isinstance(session.get("account"), dict) else {}
+        ok, message, fields = wb_tencent.refresh_token(
+            auth,
+            uid=str(account.get("uid") or ""),
+            enterprise_id=str(account.get("enterpriseId") or ""),
+            device_token=str(session.get("device_token") or ""),
+        )
+        fields = fields if isinstance(fields, dict) else {}
+        if not ok:
+            failure = str(fields.get("failure") or "")
+            if failure in ("network", "rate_limited", "server", "http"):
+                kind = {
+                    "network": "network",
+                    "rate_limited": "rate_limit",
+                    "server": "server",
+                    "http": "http",
+                }.get(failure, "unknown")
+                return _credit_error_result(
+                    "令牌续期失败：%s" % message, kind=kind,
+                    status=fields.get("status") or 0,
+                    code=fields.get("code") or 0)
+            result = dict(first_result)
+            result.update({
                 "ok": False,
                 "credits": None,
                 "unlimited": False,
-                "expired": False,
-                "message": "账号文件无法读取（%s: %s）" % (type(e).__name__, e),
-            }
-        return wb_tencent.fetch_credits(session)
+                "expired": True,
+                "error_kind": "auth",
+                "auth_suspect": False,
+                "message": "%s；自动续期失败：%s" % (
+                    str(first_result.get("message") or "登录状态已失效"), message),
+            })
+            return result
+
+        new_session = dict(session)
+        new_auth = dict(auth)
+        if fields.get("access_token"):
+            new_auth["accessToken"] = fields["access_token"]
+        if fields.get("refresh_token"):
+            new_auth["refreshToken"] = fields["refresh_token"]
+        if fields.get("expires_at"):
+            new_auth["expiresAt"] = fields["expires_at"]
+        if fields.get("domain"):
+            new_auth["domain"] = fields["domain"]
+        new_session["auth"] = new_auth
+        try:
+            wb_accounts.update_tokens(item["file"], fields, self.accounts_dir)
+        except Exception as e:  # noqa: BLE001
+            return _credit_error_result(
+                "令牌续期成功但写入账号文件失败（%s: %s）" % (
+                    type(e).__name__, e), kind="local")
+        retry = wb_tencent.fetch_credits(new_session)
+        if not retry.get("ok") and retry.get("expired") and not retry.get("unlimited"):
+            retry = dict(retry)
+            retry["message"] = "%s（已自动续期并重试）" % (
+                retry.get("message") or "登录状态已失效")
+        return retry
 
     def credits_snapshot(self, force=False):
         items = wb_accounts.list_accounts(self.accounts_dir)
@@ -136,19 +226,16 @@ class UISession(object):
         tasks = []
         now = time.time()
         with self.credits_lock:
+            generation = self.credits_generation
             for item in items:
                 filename = str(item.get("file") or "")
                 if not filename:
                     continue
                 if item.get("error"):
-                    credits[filename] = {
-                        "ok": False,
-                        "credits": None,
-                        "unlimited": False,
-                        "expired": False,
-                        "message": str(item.get("error") or "账号文件异常"),
-                        "checked_at": int(now),
-                    }
+                    result = _credit_error_result(
+                        str(item.get("error") or "账号文件异常"), kind="local")
+                    result["checked_at"] = int(now)
+                    credits[filename] = result
                     continue
                 cached = None if force else self.credits_cache.get(filename)
                 if cached:
@@ -172,19 +259,15 @@ class UISession(object):
                     try:
                         result = future.result()
                     except Exception as e:  # noqa: BLE001
-                        result = {
-                            "ok": False,
-                            "credits": None,
-                            "unlimited": False,
-                            "expired": False,
-                            "message": "积分查询异常（%s: %s）" % (
-                                type(e).__name__, e),
-                        }
+                        result = _credit_error_result(
+                            "积分查询异常（%s: %s）" % (type(e).__name__, e),
+                            kind="unknown")
                     result = dict(result)
                     result["checked_at"] = int(time.time())
                     credits[filename] = result
                     with self.credits_lock:
-                        self.credits_cache[filename] = (time.time(), result)
+                        if self.credits_generation == generation:
+                            self.credits_cache[filename] = (time.time(), result)
 
         return {"credits": credits, "at": int(time.time())}
 

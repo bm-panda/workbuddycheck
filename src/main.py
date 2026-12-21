@@ -29,7 +29,7 @@ import wb_local  # noqa: E402
 import wb_tencent  # noqa: E402
 
 APP_NAME = "WorkBuddy 自动签到"
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.6.1"
 APP_TAGLINE = "多账号签到 · 成长中心全自动 · 定时无忧"
 
 REFRESH_SKEW = 600

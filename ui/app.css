@@ -259,6 +259,16 @@ h1 {
   font-weight: 700;
 }
 
+.account-credit.issue {
+  background: #fff7ed;
+}
+
+.account-credit.issue .credit-value {
+  color: #b45309;
+  font-size: 12px;
+  font-weight: 700;
+}
+
 .account-credit.tone-zero {
   background: #f3f4f6;
 }
