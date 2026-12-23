@@ -13,6 +13,10 @@
     running: false,
     hasRun: false,
     runTimer: null,
+    runLoggedStart: false,
+    runLoggedDone: false,
+    runSeen: {},
+    lastRunPollError: '',
     removeFile: null,
     removeButton: null,
     removeTimer: null,
@@ -30,6 +34,11 @@
       loading: false,
       busy: false,
       pending: null
+    },
+    terminal: {
+      lines: [],
+      autoScroll: true,
+      maxLines: 500
     }
   };
 
@@ -91,14 +100,123 @@
     });
   }
 
-  function showError(message) {
-    var box = el('error');
-    box.textContent = message || '';
-    box.hidden = !message;
+  function nowClock() {
+    var date = new Date();
+    return pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' +
+      pad(date.getSeconds());
   }
 
-  function clearError() {
-    showError('');
+  function log(level, message) {
+    if (!message) {
+      return;
+    }
+    var box = el('terminal-log');
+    if (!box) {
+      return;
+    }
+    level = level || 'info';
+    var tag = {'info': 'INFO', 'ok': 'OK', 'warn': 'WARN', 'error': 'ERR'}[level] || 'INFO';
+    var text = String(message);
+    var clock = nowClock();
+    var line = document.createElement('div');
+    line.className = 'term-line term-' + level;
+    var timeEl = document.createElement('span');
+    timeEl.className = 'term-time';
+    timeEl.textContent = '[' + clock + ']';
+    var levelEl = document.createElement('span');
+    levelEl.className = 'term-level';
+    levelEl.textContent = tag;
+    var textEl = document.createElement('span');
+    textEl.className = 'term-text';
+    textEl.textContent = text;
+    line.appendChild(timeEl);
+    line.appendChild(levelEl);
+    line.appendChild(textEl);
+    box.appendChild(line);
+    state.terminal.lines.push({time: clock, level: level, text: text});
+    if (state.terminal.lines.length > state.terminal.maxLines) {
+      state.terminal.lines.shift();
+    }
+    while (box.children.length > state.terminal.maxLines) {
+      box.removeChild(box.firstChild);
+    }
+    var count = el('term-count');
+    if (count) {
+      count.textContent = state.terminal.lines.length + ' 行';
+    }
+    if (state.terminal.autoScroll) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  function clearTerminal() {
+    var box = el('terminal-log');
+    if (box) {
+      box.innerHTML = '';
+    }
+    state.terminal.lines = [];
+    state.terminal.autoScroll = true;
+    var bottom = el('btn-term-bottom');
+    if (bottom) {
+      bottom.hidden = true;
+    }
+    var count = el('term-count');
+    if (count) {
+      count.textContent = '0 行';
+    }
+    log('info', '日志已清空');
+  }
+
+  function copyTerminal() {
+    var text = state.terminal.lines.map(function (item) {
+      var tag = {'info': 'INFO', 'ok': 'OK', 'warn': 'WARN', 'error': 'ERR'}[item.level] || 'INFO';
+      return '[' + item.time + '] ' + tag + ' ' + item.text;
+    }).join('\n');
+    copyText(text, function (ok) {
+      log(ok ? 'ok' : 'error', ok ? '日志已复制' : '复制失败，请手动选择日志复制');
+    });
+  }
+
+  function creditSignature(result) {
+    if (!result) {
+      return 'none';
+    }
+    if (result.ok) {
+      return 'ok:' + (result.unlimited ? 'unlimited' : result.credits) +
+        ':' + (result.error_kind || '');
+    }
+    return 'err:' + (result.expired ? 'expired' : '') +
+      ':' + (result.error_kind || '') +
+      ':' + (result.http_status || 0) +
+      ':' + (result.code || 0);
+  }
+
+  function creditLogLevel(result) {
+    return (result.expired || result.error_kind === 'auth') ? 'error' : 'warn';
+  }
+
+  function logCreditResults(force, prev, next) {
+    state.accounts.forEach(function (account) {
+      var result = next[account.file];
+      if (!result) {
+        return;
+      }
+      var name = accountName(account);
+      var signature = creditSignature(result);
+      var previous = creditSignature(prev[account.file]);
+      if (force) {
+        if (result.ok) {
+          log('ok', '积分：' + name + ' → ' +
+            (result.unlimited ? '不限' : formatCredits(result.credits)));
+        } else {
+          log(creditLogLevel(result),
+            '积分：' + name + ' · ' + (result.message || '查询失败'));
+        }
+      } else if (signature !== previous && !result.ok) {
+        log(creditLogLevel(result),
+          '积分状态变化：' + name + ' · ' + (result.message || '查询失败'));
+      }
+    });
   }
 
   function pad(number) {
@@ -199,6 +317,15 @@
       if (kind === 'permission') {
         return {value: '权限受限', cls: 'issue', title: title};
       }
+      if (kind === 'expired') {
+        return {value: '已过期', cls: 'issue', title: title};
+      }
+      if (kind === 'auth_pending') {
+        return {value: '待确认', cls: 'issue', title: title};
+      }
+      if (kind === 'busy') {
+        return {value: '刷新中', cls: 'muted', title: title};
+      }
       if (kind === 'network') {
         return {value: '网络异常', cls: 'muted', title: title};
       }
@@ -226,8 +353,8 @@
     }
     var message = result.message || '积分查询失败';
     var kind = result.error_kind || (result.expired ? 'auth' : '');
-    var level = (result.expired || kind === 'auth' || kind === 'permission') ?
-      'urgent' : 'muted';
+    var level = (result.expired || kind === 'auth' || kind === 'permission' ||
+      kind === 'auth_pending' || kind === 'expired') ? 'urgent' : 'muted';
     return {text: message, level: level, title: message};
   }
 
@@ -264,7 +391,7 @@
     if (left <= 0) {
       return {
         level: 'urgent',
-        text: '积分已到期：' + shortTime + '（' + creditsText + ' 积分）',
+        text: '⚠ 积分已到期：' + shortTime + '（' + creditsText + ' 积分）',
         compact: '已到期 ' + shortTime,
         title: '积分到期时间：' + fullTime
       };
@@ -281,7 +408,7 @@
     if (left <= 3 * 86400) {
       return {
         level: 'urgent',
-        text: '积分即将到期：' + shortTime + '（' + creditsText + ' 积分，剩 ' + days + ' 天）',
+        text: '⚠ 积分即将到期：' + shortTime + '（' + creditsText + ' 积分，剩 ' + days + ' 天）',
         compact: '即将到期 ' + shortTime + '（' + creditsText + ' 积分，剩 ' + days + ' 天）',
         title: '积分到期时间：' + fullTime
       };
@@ -289,7 +416,7 @@
     if (left <= 7 * 86400) {
       return {
         level: 'soon',
-        text: '积分即将到期：' + shortTime + '（' + creditsText + ' 积分，剩 ' + days + ' 天）',
+        text: '⚠ 积分即将到期：' + shortTime + '（' + creditsText + ' 积分，剩 ' + days + ' 天）',
         compact: '即将到期 ' + shortTime + '（' + creditsText + ' 积分，剩 ' + days + ' 天）',
         title: '积分到期时间：' + fullTime
       };
@@ -315,7 +442,7 @@
     if (at <= now || at - now > 365 * 86400) {
       return '';
     }
-    var label = formatShortTime(at) + ' 积分到期';
+    var label = formatShortTime(at).split(' ')[0];
     return at - now <= 7 * 86400 ? '⚠ ' + label : label;
   }
 
@@ -382,13 +509,16 @@
     el('empty-state').hidden = count > 0;
     if (!count) {
       el('empty-text').textContent =
-        '还没有保存账号，点击下方「添加账号」登录。';
+        '还没有保存账号，点击上方「添加账号」登录。';
       el('fallback-hint').hidden = !state.hasFallback;
     }
 
     state.accounts.forEach(function (account) {
       var row = document.createElement('div');
       row.className = 'account-item';
+
+      var main = document.createElement('div');
+      main.className = 'account-main';
 
       var info = document.createElement('div');
       info.className = 'account-info';
@@ -415,31 +545,6 @@
       sub.title = sub.textContent;
       info.appendChild(sub);
 
-      var expiry = expiryState(account);
-      if (expiry) {
-        var expiryEl = document.createElement('div');
-        expiryEl.className = 'account-expiry ' + expiry.level;
-        expiryEl.textContent = expiry.text;
-        expiryEl.title = expiry.title || expiry.text;
-        info.appendChild(expiryEl);
-      }
-
-      var creditNote = creditErrorNote(account);
-      if (creditNote) {
-        var noteEl = document.createElement('div');
-        noteEl.className = 'account-expiry ' + creditNote.level;
-        noteEl.textContent = creditNote.text;
-        noteEl.title = creditNote.title;
-        info.appendChild(noteEl);
-      }
-
-      if (account.error) {
-        var err = document.createElement('div');
-        err.className = 'account-err';
-        err.textContent = account.error;
-        info.appendChild(err);
-      }
-
       var view = creditView(account);
       if (view.cls) {
         row.classList.add(view.cls);
@@ -461,9 +566,36 @@
         handleRemove(account, remove);
       });
 
-      row.appendChild(info);
-      row.appendChild(credit);
-      row.appendChild(remove);
+      main.appendChild(info);
+      main.appendChild(credit);
+      main.appendChild(remove);
+      row.appendChild(main);
+
+      var expiry = expiryState(account);
+      if (expiry) {
+        var expiryEl = document.createElement('div');
+        expiryEl.className = 'account-details ' + expiry.level;
+        expiryEl.textContent = expiry.text;
+        expiryEl.title = expiry.title || expiry.text;
+        row.appendChild(expiryEl);
+      }
+
+      var creditNote = creditErrorNote(account);
+      if (creditNote) {
+        var noteEl = document.createElement('div');
+        noteEl.className = 'account-details ' + creditNote.level;
+        noteEl.textContent = creditNote.text;
+        noteEl.title = creditNote.title;
+        row.appendChild(noteEl);
+      }
+
+      if (account.error) {
+        var err = document.createElement('div');
+        err.className = 'account-details account-err';
+        err.textContent = account.error;
+        row.appendChild(err);
+      }
+
       list.appendChild(row);
     });
     renderLocalNearestExpiry();
@@ -495,7 +627,7 @@
       renderAccounts();
       loadCredits(!!forceCredits);
     }).catch(function (e) {
-      showError('读取账号列表失败：' + e.message);
+      log('error', '读取账号列表失败：' + e.message);
       updateCreditsButton();
     });
   }
@@ -517,6 +649,7 @@
     }
 
     var requestId = ++state.creditRequest;
+    var previous = state.credits;
     state.creditsLoading = true;
     state.creditsForcePending = false;
     renderAccounts();
@@ -525,9 +658,11 @@
       if (requestId !== state.creditRequest) {
         return;
       }
-      state.credits = data.credits || {};
+      var next = data.credits || {};
+      state.credits = next;
       state.creditsLoading = false;
       renderAccounts();
+      logCreditResults(!!force, previous, next);
       if (el('local-overlay') && !el('local-overlay').hidden) {
         renderLocalTargets();
       }
@@ -542,22 +677,8 @@
       state.creditsLoading = false;
       state.creditsForcePending = false;
       updateCreditsButton();
-      showError('查询积分失败：' + e.message);
+      log('error', '查询积分失败：' + e.message);
     });
-  }
-
-  function showLocalStatus(message, isError) {
-    var box = isError ? el('local-error') : el('local-status');
-    var other = isError ? el('local-status') : el('local-error');
-    if (other) {
-      other.textContent = '';
-      other.hidden = true;
-    }
-    if (!box) {
-      return;
-    }
-    box.textContent = message || '';
-    box.hidden = !message;
   }
 
   function renderLocalShared() {
@@ -742,20 +863,28 @@
       renderLocalTargets();
       renderLocalShared();
       renderLocalNearestExpiry();
+      return data;
     }, function (e) {
       state.local.loading = false;
-      showLocalStatus('读取本机登录失败：' + e.message, true);
+      log('error', '读取本机登录失败：' + e.message);
       renderLocalTargets();
       renderLocalShared();
+      return null;
     });
+  }
+
+  function restoreFocus(target) {
+    if (target && typeof target.focus === 'function' &&
+        document.contains(target)) {
+      target.focus();
+    }
   }
 
   function openLocal() {
     if (state.running) {
       return;
     }
-    clearError();
-    showLocalStatus('', false);
+    state.local.returnFocus = document.activeElement;
     show(el('local-overlay'));
     state.local.loading = true;
     state.local.shared = null;
@@ -763,29 +892,40 @@
     renderLocalShared();
     renderLocalNearestExpiry();
     loadLocalTargets();
+    var first = el('local-list').querySelector('select, button');
+    (first || el('btn-local-close')).focus();
   }
 
   function closeLocal() {
     closeLocalConfirm();
     hide(el('local-overlay'));
-    showLocalStatus('', false);
+    restoreFocus(state.local.returnFocus);
+    state.local.returnFocus = null;
   }
 
-  function runLocalAction(path, body) {
+  function runLocalAction(path, body, label) {
     if (state.local.busy) {
       return;
     }
     state.local.busy = true;
-    showLocalStatus('', false);
-    renderLocalTargets();
+    closeLocal();
+    log('info', (label || '本机操作') + '：开始执行…');
     api(path, {method: 'POST', body: body}).then(function (res) {
       state.local.busy = false;
-      showLocalStatus(res.message || '操作完成', false);
-      loadLocalTargets();
+      log('ok', (label || '本机操作') + '：' + (res.message || '操作完成'));
+      loadLocalTargets().then(function (data) {
+        if (!data || !data.shared) {
+          return;
+        }
+        var shared = data.shared;
+        log('info', '共享状态：对话 ' + (shared.workbuddy_sessions || 0) + '/' +
+          (shared.codebuddy_conversations || 0) + ' · 记忆 ' +
+          (shared.memory_lines || 0) + ' 行');
+      });
       loadAccounts(true);
     }, function (e) {
       state.local.busy = false;
-      showLocalStatus(e.message, true);
+      log('error', (label || '本机操作') + '失败：' + e.message);
       renderLocalTargets();
     });
   }
@@ -794,7 +934,7 @@
     state.local.pending = action;
     el('local-confirm-text').textContent = message;
     show(el('local-confirm'));
-    showLocalStatus('', false);
+    el('btn-confirm-ok').focus();
   }
 
   function closeLocalConfirm() {
@@ -814,10 +954,13 @@
     });
     var label = account ? accountName(account) : file;
     var message;
+    var actionLabel;
     if (target.product === 'codebuddy') {
+      actionLabel = '切换 CodeBuddy CLI / 桌面端';
       message = 'CodeBuddy CLI 与桌面端将一起切换为「' + label +
         '」，并先备份当前登录与数据。';
     } else {
+      actionLabel = '切换 ' + target.name;
       message = '将「' + target.name + '」切换为「' + label +
         '」，并先备份当前登录与数据。';
     }
@@ -826,21 +969,23 @@
     }
     askLocal(message, function () {
       runLocalAction('/api/local/switch',
-        {target: target.id, file: file, restart: true});
+        {target: target.id, file: file, restart: true}, actionLabel);
     });
   }
 
   function importLocal(target) {
     askLocal('把当前本机登录导入为可切换账号？不会改变登录状态。',
       function () {
-        runLocalAction('/api/local/import', {target: target.id});
+        runLocalAction('/api/local/import', {target: target.id},
+          '导入 ' + target.name + ' 当前登录');
       });
   }
 
   function restoreLocal(target) {
     askLocal('回滚「' + target.name + '」到上次备份？登录、会话与记忆会一起还原。',
       function () {
-        runLocalAction('/api/local/restore', {target: target.id});
+        runLocalAction('/api/local/restore', {target: target.id},
+          '回滚 ' + target.name);
       });
   }
 
@@ -863,10 +1008,10 @@
       method: 'POST',
       body: {file: account.file}
     }).then(function () {
-      clearError();
+      log('ok', '已移除账号：' + accountName(account));
       return loadAccounts();
     }).catch(function (e) {
-      showError('移除账号失败：' + e.message);
+      log('error', '移除账号失败：' + e.message);
     });
   }
 
@@ -883,6 +1028,10 @@
       removeButtons[i].disabled = running;
     }
     updateCreditsButton();
+    var dot = el('term-dot');
+    if (dot) {
+      dot.classList.toggle('active', !!running);
+    }
     if (!el('local-overlay').hidden) {
       renderLocalTargets();
     }
@@ -906,56 +1055,32 @@
 
   function renderRun(data) {
     data = data || {};
-    var statusBox = el('run-status');
-    var items = data.items || [];
-    var total = data.total || items.length;
-    var doneCount = items.filter(function (item) {
-      return item.status === 'ok' || item.status === 'skipped' ||
-        item.status === 'fail';
-    }).length;
-
     if (data.status === 'idle') {
-      hide(statusBox);
-      hide(el('run-summary'));
       return;
     }
-
-    show(statusBox);
-    var modeLabel = MODE_LABELS[data.mode] || data.mode || '';
-    el('run-title').textContent = data.status === 'running' ?
-      ('正在执行' + (modeLabel ? ' · ' + modeLabel : '')) : '执行完成';
-    el('run-progress').textContent = total ?
-      (doneCount + ' / ' + total) :
-      (data.status === 'running' ? '准备中' : '');
-
-    var runList = el('run-list');
-    runList.innerHTML = '';
-    items.forEach(function (item) {
-      var row = document.createElement('div');
-      row.className = 'run-item' + (item.status === 'fail' ? ' fail' : '');
-
-      var name = document.createElement('span');
-      name.className = 'run-name';
-      name.textContent = item.name || ('账号 ' + item.index);
-      name.title = name.textContent;
-
-      var stateText = document.createElement('span');
-      stateText.className = 'run-state';
-      stateText.textContent = runItemState(item);
-
-      var text = document.createElement('span');
-      text.className = 'run-text';
-      text.textContent = item.text || '';
-      text.title = item.text || '';
-
-      row.appendChild(name);
-      row.appendChild(stateText);
-      row.appendChild(text);
-      runList.appendChild(row);
+    if (data.status === 'running' && !state.runLoggedStart) {
+      state.runLoggedStart = true;
+      log('info', '开始签到：' + (MODE_LABELS[data.mode] || data.mode || ''));
+    }
+    (data.items || []).forEach(function (item) {
+      var key = String(item.index) + ':' + String(item.status);
+      if (state.runSeen[key]) {
+        return;
+      }
+      state.runSeen[key] = true;
+      var name = item.name || ('账号 ' + item.index);
+      if (item.status === 'running') {
+        log('info', '执行中：' + name);
+      } else if (item.status === 'ok' || item.status === 'skipped' ||
+                 item.status === 'fail') {
+        var level = item.status === 'fail' ? 'error' :
+          (item.status === 'skipped' ? 'warn' : 'ok');
+        log(level, name + ' · ' + runItemState(item) +
+          (item.text ? '：' + item.text : ''));
+      }
     });
-
-    var summaryBox = el('run-summary');
-    if (data.status === 'done') {
+    if (data.status === 'done' && !state.runLoggedDone) {
+      state.runLoggedDone = true;
       var summary = data.error || '';
       if (!summary) {
         if (data.result === 'NO_AUTH' && data.report) {
@@ -964,11 +1089,7 @@
           summary = data.summary || data.msg || data.report || '执行完成';
         }
       }
-      summaryBox.textContent = summary;
-      summaryBox.hidden = !summary;
-    } else {
-      summaryBox.textContent = '';
-      summaryBox.hidden = true;
+      log(data.error || data.result === 'NO_AUTH' ? 'error' : 'info', summary);
     }
   }
 
@@ -978,6 +1099,7 @@
     }
     state.runTimer = setTimeout(function () {
       api('/api/run/status').then(function (data) {
+        state.lastRunPollError = '';
         renderRun(data);
         if (data.status === 'running') {
           scheduleRunPoll();
@@ -987,7 +1109,11 @@
           loadAccounts(true);
         }
       }).catch(function (e) {
-        showError('读取运行进度失败：' + e.message);
+        var message = '读取运行进度失败：' + e.message;
+        if (message !== state.lastRunPollError) {
+          state.lastRunPollError = message;
+          log('error', message);
+        }
         scheduleRunPoll();
       });
     }, 1000);
@@ -997,7 +1123,10 @@
     if (state.running) {
       return;
     }
-    clearError();
+    state.runLoggedStart = false;
+    state.runLoggedDone = false;
+    state.runSeen = {};
+    state.lastRunPollError = '';
     api('/api/run/start', {
       method: 'POST',
       body: {mode: el('mode').value}
@@ -1007,7 +1136,7 @@
       renderRun(data);
       scheduleRunPoll();
     }).catch(function (e) {
-      showError('启动签到失败：' + e.message);
+      log('error', '启动签到失败：' + e.message);
     });
   }
 
@@ -1015,8 +1144,9 @@
     if (state.running) {
       return;
     }
-    clearError();
+    state.login.returnFocus = document.activeElement;
     show(el('login-overlay'));
+    el('btn-login-cancel').focus();
     startLogin();
   }
 
@@ -1036,24 +1166,18 @@
     }
   }
 
-  function showLoginError(message) {
-    var box = el('login-error-box');
-    box.textContent = message || '';
-    box.hidden = !message;
-  }
-
   function startLogin() {
     stopLoginPoll(false);
     var login = state.login;
     login.active = true;
     login.state = '';
     login.authUrl = '';
+    login.warnedNetwork = false;
+    login.warnedFluctuation = false;
 
-    hide(el('login-error-box'));
     hide(el('login-link-row'));
-    hide(el('btn-login-retry'));
     el('login-link').textContent = '';
-    el('login-status').textContent = '正在打开浏览器…';
+    log('info', '添加账号：正在打开浏览器…');
 
     api('/api/login/start', {method: 'POST', body: {}}).then(function (data) {
       if (!login.active) {
@@ -1065,19 +1189,17 @@
       el('login-link').title = login.authUrl;
       show(el('login-link-row'));
       if (data.opened === false) {
-        el('login-status').textContent =
-          '浏览器没有自动打开，请点击「在浏览器打开」';
+        log('warn', '浏览器没有自动打开，请点击「在浏览器打开」或复制链接');
       } else {
-        el('login-status').textContent = '已打开浏览器，请完成登录';
+        log('info', '已打开浏览器，请完成登录');
       }
       scheduleLoginPoll();
     }).catch(function (e) {
       if (!login.active) {
         return;
       }
-      el('login-status').textContent = '';
-      showLoginError(e.message);
-      show(el('btn-login-retry'));
+      log('error', '获取登录链接失败：' + e.message);
+      closeLogin(false);
     });
   }
 
@@ -1110,53 +1232,52 @@
         stopLoginPoll(true);
         var account = res.account || {};
         var name = account.nickname || account.uid || '';
-        el('login-status').textContent =
-          (res.updated ? '已更新账号：' : '已添加账号：') + name;
-        hide(el('login-error-box'));
+        log('ok', (res.updated ? '已更新账号：' : '已添加账号：') + name);
         state.credits = {};
+        closeLogin(false);
         loadAccounts(true);
-        login.closeTimer = setTimeout(function () {
-          closeLogin(false);
-        }, 1000);
         return;
       }
 
       if (res.status === 'expired' || res.status === 'invalid' ||
           res.status === 'error') {
         stopLoginPoll(true);
-        hide(el('login-link-row'));
-        el('login-status').textContent = '';
-        showLoginError(res.message || (res.status === 'expired' ?
+        log('error', res.message || (res.status === 'expired' ?
           '登录链接已过期，请重新打开。' :
           (res.status === 'invalid' ? '登录状态已失效，请重新打开登录页。' :
             '获取登录状态失败，请重试。')));
-        show(el('btn-login-retry'));
+        closeLogin(false);
         return;
       }
 
-      el('login-status').textContent = res.warning ?
-        '网络波动，继续等待登录' : '等待浏览器完成登录';
+      if (res.warning && !login.warnedFluctuation) {
+        login.warnedFluctuation = true;
+        log('warn', '网络波动，继续等待登录');
+      }
       scheduleLoginPoll();
     }).catch(function () {
       login.polling = false;
       if (!login.active || login.state !== currentState) {
         return;
       }
-      el('login-status').textContent = '查询登录状态失败，正在重试';
+      if (!login.warnedNetwork) {
+        login.warnedNetwork = true;
+        log('warn', '查询登录状态失败，正在重试');
+      }
       scheduleLoginPoll();
     });
   }
 
-  function closeLogin(sendCancel) {
+  function closeLogin(sendCancel, keepPolling) {
     var login = state.login;
     var previousState = login.state;
-    stopLoginPoll(false);
+    stopLoginPoll(!!keepPolling);
     hide(el('login-overlay'));
     hide(el('login-link-row'));
-    hide(el('btn-login-retry'));
-    hide(el('login-error-box'));
-    login.state = '';
-    login.authUrl = '';
+    if (!keepPolling) {
+      login.state = '';
+      login.authUrl = '';
+    }
 
     if (sendCancel) {
       api('/api/login/cancel', {
@@ -1164,6 +1285,8 @@
         body: {state: previousState}
       }).catch(function () {});
     }
+    restoreFocus(state.login.returnFocus);
+    state.login.returnFocus = null;
   }
 
   function fallbackCopy(text, done) {
@@ -1201,8 +1324,21 @@
   el('btn-add').addEventListener('click', openLogin);
   el('btn-run').addEventListener('click', startRun);
   el('btn-credits').addEventListener('click', function () {
-    clearError();
     loadCredits(true);
+  });
+  el('btn-term-clear').addEventListener('click', clearTerminal);
+  el('btn-term-copy').addEventListener('click', copyTerminal);
+  el('btn-term-bottom').addEventListener('click', function () {
+    state.terminal.autoScroll = true;
+    hide(el('btn-term-bottom'));
+    var box = el('terminal-log');
+    box.scrollTop = box.scrollHeight;
+  });
+  el('terminal-log').addEventListener('scroll', function () {
+    var box = el('terminal-log');
+    var nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+    state.terminal.autoScroll = nearBottom;
+    el('btn-term-bottom').hidden = nearBottom;
   });
 
   el('btn-local').addEventListener('click', openLocal);
@@ -1223,11 +1359,14 @@
     }
   });
 
+  el('btn-login-background').addEventListener('click', function () {
+    closeLogin(false, true);
+    log('info', '已转到后台等待登录，结果将在终端显示');
+  });
   el('btn-login-cancel').addEventListener('click', function () {
+    log('info', '已取消添加账号');
     closeLogin(true);
   });
-
-  el('btn-login-retry').addEventListener('click', startLogin);
 
   el('btn-copy').addEventListener('click', function () {
     var login = state.login;
@@ -1235,16 +1374,8 @@
       if (!login.active) {
         return;
       }
-      if (ok) {
-        el('login-status').textContent = '登录链接已复制';
-        setTimeout(function () {
-          if (login.active) {
-            el('login-status').textContent = '已打开浏览器，请完成登录';
-          }
-        }, 1500);
-      } else {
-        el('login-status').textContent = '复制失败，请手动选择链接复制';
-      }
+      log(ok ? 'info' : 'error',
+        ok ? '登录链接已复制' : '复制失败，请手动选择链接复制');
     });
   });
 
@@ -1253,9 +1384,9 @@
       method: 'POST',
       body: {state: state.login.state}
     }).then(function () {
-      el('login-status').textContent = '已在浏览器打开，请完成登录';
+      log('info', '已在浏览器打开，请完成登录');
     }, function (e) {
-      showLoginError(e.message);
+      log('error', '打开浏览器失败：' + e.message);
     });
   });
 
@@ -1274,5 +1405,6 @@
     }
   });
 
+  log('info', '面板已就绪');
   loadAccounts();
 })();

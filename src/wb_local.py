@@ -114,7 +114,8 @@ def _candidate_paths(target):
 def target_path(target):
     candidates = _candidate_paths(target)
     if (target["id"] == "workbuddy-desktop"
-            and os.path.exists(candidates[0] + ".migrated")):
+            and os.path.exists(candidates[0] + ".migrated")
+            and os.path.isdir(os.path.dirname(candidates[0]))):
         return candidates[0]
     existing = [path for path in candidates if os.path.isfile(path)]
     if existing:
@@ -149,7 +150,17 @@ def _read_json(path):
 
 def _atomic_write_bytes(path, data):
     directory = os.path.dirname(path) or "."
-    os.makedirs(directory, exist_ok=True)
+    if os.path.exists(directory) and not os.path.isdir(directory):
+        raise LocalError(
+            "会话路径 %s 不是文件夹（被同名文件挡住），无法写入登录文件；"
+            "请先重命名或移除该文件，或启动一次 WorkBuddy 客户端重建 auth 文件夹"
+            % directory)
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except FileExistsError as e:
+        raise LocalError(
+            "会话目录 %s 无法创建（%s），请检查是否已有同名文件或目录权限异常"
+            % (directory, e)) from e
     fd, tmp_name = tempfile.mkstemp(
         prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=directory)
     try:
@@ -660,11 +671,16 @@ def _ensure_saved_fresh(raw, filename, accounts_dir):
     if not str(auth.get("refreshToken") or "").strip():
         raise LocalError("账号令牌已过期且没有 refreshToken，请重新登录")
     account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
+    try:
+        saved_path = wb_accounts.account_path(filename, accounts_dir)
+    except Exception:  # noqa: BLE001
+        saved_path = None
     ok, message, fields = wb_tencent.refresh_token(
         auth,
         uid=str(account.get("uid") or ""),
         enterprise_id=str(account.get("enterpriseId") or ""),
         device_token=str(raw.get("device_token") or ""),
+        account_path=saved_path,
     )
     if not ok:
         raise LocalError("账号令牌续期失败：%s" % message)
@@ -995,7 +1011,8 @@ def import_local(target_id, accounts_dir=None):
     if tokens["expires_at"] <= time.time() and tokens["refresh_token"]:
         ok, message, fields = wb_tencent.refresh_token(
             refresh_auth, uid=tokens["uid"], enterprise_id=tokens["enterprise_id"],
-            device_token=str(raw.get("device_token") or ""))
+            device_token=str(raw.get("device_token") or ""),
+            account_path=path)
         if not ok:
             raise LocalError("本机登录已过期且续期失败：%s" % message)
         tokens["access_token"] = fields.get("access_token") or tokens["access_token"]

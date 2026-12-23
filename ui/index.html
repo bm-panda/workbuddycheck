@@ -3,61 +3,60 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>WorkBuddy多账号签到</title>
+  <title>WorkBuddy多账号管理面板</title>
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
   <div class="panel">
-    <header class="header">
-      <h1>WorkBuddy多账号管理面板</h1>
-      <p class="subtitle"> 一键签到 · 本地切换 · 回话同步 · 自动续期 </p>
-    </header>
-
     <main class="stage">
       <section class="card accounts-card">
         <div class="card-head">
           <span class="label">已保存账号</span>
-          <span class="card-head-meta">
-            <span id="account-count" class="hint">正在读取</span>
-            <button id="btn-local" class="ghost tiny" type="button">本机账号</button>
-            <button id="btn-credits" class="ghost tiny" type="button">刷新积分</button>
-          </span>
+          <span id="account-count" class="hint">正在读取</span>
+        </div>
+        <div class="card-actions">
+          <button id="btn-add" class="primary" type="button">添加账号</button>
+          <button id="btn-credits" class="ghost" type="button">刷新积分</button>
         </div>
         <div id="account-list" class="account-list"></div>
         <div id="empty-state" class="empty" hidden>
-          <p id="empty-text">还没有保存账号，点击下方「添加账号」登录。</p>
+          <p id="empty-text">还没有保存账号，点击上方「添加账号」登录。</p>
           <p id="fallback-hint" class="hint" hidden>未添加账号时，将使用本机 WorkBuddy 桌面端登录态。</p>
         </div>
       </section>
 
-      <section class="card run-card">
-        <div class="field">
-          <label for="mode" class="label">执行内容</label>
-          <select id="mode" class="select">
-            <option value="auto">签到 + 成长中心</option>
-            <option value="growth">仅成长中心</option>
-            <option value="claim">仅领取签到</option>
-            <option value="all">状态 + 领取</option>
-            <option value="status">仅查签到状态</option>
-            <option value="doctor">离线检查凭据</option>
-          </select>
-        </div>
-
-        <div id="run-status" class="run-status" hidden>
-          <div class="run-head">
-            <span id="run-title">正在执行</span>
-            <span id="run-progress" class="hint"></span>
+      <section class="card terminal-card">
+        <div class="term-controls">
+          <div class="field term-mode">
+            <label for="mode" class="label">执行内容</label>
+            <select id="mode" class="select">
+              <option value="auto">签到 + 成长中心</option>
+              <option value="growth">仅成长中心</option>
+              <option value="claim">仅领取签到</option>
+              <option value="all">状态 + 领取</option>
+              <option value="status">仅查签到状态</option>
+              <option value="doctor">离线检查凭据</option>
+            </select>
           </div>
-          <div id="run-list" class="run-list"></div>
-          <div id="run-summary" class="summary" hidden></div>
+          <div class="term-actions">
+            <button id="btn-run" class="primary" type="button">开始签到</button>
+            <button id="btn-local" class="ghost" type="button">切换本机账号</button>
+          </div>
         </div>
 
-        <div id="error" class="error" role="alert" hidden></div>
-
-        <div class="button-row">
-          <button id="btn-add" class="ghost" type="button">添加账号</button>
-          <button id="btn-run" class="primary" type="button">开始签到</button>
+        <div class="term-head">
+          <span class="term-title">
+            <span id="term-dot" class="term-dot"></span>
+            <span class="label">操作日志</span>
+            <span id="term-count" class="hint"></span>
+          </span>
+          <span class="term-tools">
+            <button id="btn-term-bottom" class="ghost tiny" type="button" hidden>回到底部</button>
+            <button id="btn-term-copy" class="ghost tiny" type="button">复制</button>
+            <button id="btn-term-clear" class="ghost tiny" type="button">清空</button>
+          </span>
         </div>
+        <div id="terminal-log" class="terminal-log" role="log" aria-live="polite"></div>
       </section>
     </main>
 
@@ -73,21 +72,18 @@
 
       <ol class="login-steps">
         <li>在浏览器中完成登录</li>
-        <li>授权成功后，窗口会自动保存账号</li>
+        <li>授权成功后，窗口会自动保存账号，结果在右侧终端显示</li>
       </ol>
 
       <div id="login-link-row" class="link-row" hidden>
         <span id="login-link" class="link-text"></span>
         <button id="btn-copy" class="ghost tiny" type="button">复制链接</button>
-        <button id="btn-open" class="ghost tiny" type="button">在浏览器打开</button>
+        <button id="btn-open" class="primary tiny" type="button">在浏览器打开</button>
       </div>
 
-      <div id="login-status" class="login-status">正在打开浏览器…</div>
-      <div id="login-error-box" class="error" role="alert" hidden></div>
-
       <div class="button-row modal-actions">
+        <button id="btn-login-background" class="ghost" type="button">后台等待</button>
         <button id="btn-login-cancel" class="ghost" type="button">取消</button>
-        <button id="btn-login-retry" class="primary" type="button" hidden>重新打开登录页</button>
       </div>
 
       <p class="hint center">登录链接约 15 分钟有效，过期请重新打开</p>
@@ -112,13 +108,10 @@
         </div>
       </div>
 
-      <div id="local-status" class="local-status" hidden></div>
-      <div id="local-error" class="error" role="alert" hidden></div>
-
       <div class="button-row modal-actions">
         <button id="btn-local-close" class="ghost small" type="button">关闭</button>
       </div>
-      <p class="local-note">切换账号会同步历史对话和记忆；WorkBuddy 与 CodeBuddy 相互独立，分别切换。</p>
+      <p class="local-note">切换会同步历史对话和记忆；WorkBuddy 与 CodeBuddy 分开切换。</p>
     </div>
   </div>
 

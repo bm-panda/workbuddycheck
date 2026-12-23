@@ -13,10 +13,12 @@
 import hashlib
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 CHAT_BASE = "https://copilot.tencent.com"
 ORIGIN = "https://www.codebuddy.cn"
@@ -27,8 +29,27 @@ CLIENT_VERSION = os.environ.get("WORKBUDDY_CLIENT_VERSION", "5.11.3")
 REQUEST_TIMEOUT = 30
 CREDIT_TIMEOUT = 10
 STATE_TTL = 900
+REFRESH_LOCK_TIMEOUT = 30
+REFRESH_LOCK_STALE = 60
+SESSION_DEAD_CODE = 12153
 
 _pending = {}
+
+
+class _RefreshFlight(object):
+    """同 UID 刷新单飞票据：等待方复用首发结果。"""
+
+    def __init__(self):
+        self.done = threading.Event()
+        self.result = None
+
+
+_refresh_flights = {}
+_refresh_flights_lock = threading.Lock()
+
+
+def _device_headers_enabled():
+    return os.environ.get("WORKBUDDY_DEVICE_HEADERS", "hub").strip().lower() != "off"
 
 
 class TencentError(RuntimeError):
@@ -70,7 +91,8 @@ def _headers(token=None, uid=None, refresh_token="", enterprise_id="",
     }
     if token:
         headers["Authorization"] = "Bearer %s" % token
-    headers.update(_fingerprint(uid))
+    if uid and _device_headers_enabled():
+        headers.update(_fingerprint(uid))
     if uid:
         headers["X-User-Id"] = str(uid)
     if enterprise_id:
@@ -184,17 +206,120 @@ def poll_login(state):
     }
 
 
-def refresh_token(auth, uid="", enterprise_id="", device_token=""):
-    """用 refreshToken 换新 token，返回 (ok, message, fields)。
+def _apply_refresh_fields(auth, fields):
+    mapping = {
+        "access_token": "accessToken",
+        "refresh_token": "refreshToken",
+        "expires_at": "expiresAt",
+        "domain": "domain",
+    }
+    if not isinstance(auth, dict) or not isinstance(fields, dict):
+        return
+    for key, value in fields.items():
+        if key in mapping:
+            auth[mapping[key]] = value
 
-    fields 使用账号文件的 snake_case 键，可直接交给 update_tokens。
-    """
-    auth = auth if isinstance(auth, dict) else {}
+
+def _refresh_lock_path(account_path):
+    return "%s.refresh.lock" % account_path
+
+
+def _acquire_refresh_lock(account_path):
+    path = _refresh_lock_path(account_path)
+    token = "%s:%s" % (os.getpid(), uuid.uuid4().hex)
+    deadline = time.time() + REFRESH_LOCK_TIMEOUT
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, token.encode("ascii"))
+            finally:
+                os.close(fd)
+            return True, token
+        except FileExistsError:
+            try:
+                age = time.time() - os.path.getmtime(path)
+                if age > REFRESH_LOCK_STALE:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                    continue
+            except OSError:
+                pass
+            if time.time() >= deadline:
+                return False, ""
+            time.sleep(0.2)
+        except OSError:
+            return True, ""
+
+
+def _release_refresh_lock(account_path, token):
+    if not token:
+        return
+    path = _refresh_lock_path(account_path)
+    try:
+        with open(path, "r", encoding="ascii") as fh:
+            current = fh.read().strip()
+        if current == token:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def _disk_refresh_fields(account_path, current_refresh,
+                         current_expires=0, require_newer=False):
+    """读取磁盘上已被其他进程换新的 token；仅当确有变化才返回。"""
+    if not account_path:
+        return None
+    try:
+        with open(account_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(raw, dict):
+        return None
+    auth = raw.get("auth") if isinstance(raw.get("auth"), dict) else {}
+    access = str(auth.get("accessToken") or "").strip()
     refresh = str(auth.get("refreshToken") or "").strip()
-    if not refresh:
-        return False, "该账号没有 refreshToken，需要重新登录", {
-            "failure": "missing_refresh"}
+    if not access or not refresh or refresh == str(current_refresh or "").strip():
+        return None
+    fields = {"access_token": access, "refresh_token": refresh}
+    try:
+        exp = int(auth.get("expiresAt") or 0)
+    except (TypeError, ValueError):
+        exp = 0
+    if require_newer:
+        try:
+            local_exp = int(current_expires or 0)
+        except (TypeError, ValueError):
+            local_exp = 0
+        if exp <= local_exp:
+            return None
+    if exp:
+        fields["expires_at"] = exp
+    domain = auth.get("domain")
+    if isinstance(domain, str) and domain:
+        fields["domain"] = domain
+    return fields
 
+
+def _is_session_dead_failure(fields):
+    fields = fields if isinstance(fields, dict) else {}
+    code = fields.get("code")
+    detail = str(fields.get("detail") or "").lower()
+    return (
+        code == SESSION_DEAD_CODE
+        or str(SESSION_DEAD_CODE) in detail
+        or "invalid_grant" in detail
+        or "revoked" in detail
+        or fields.get("status") in (401, 403)
+    )
+
+
+def _refresh_token_core(auth, uid="", enterprise_id="", device_token=""):
+    """一次实际上游刷新，失败时返回可读原因与 failure 分类。"""
+    refresh = str(auth.get("refreshToken") or "").strip()
     headers = _headers(
         token=str(auth.get("accessToken") or ""),
         uid=uid,
@@ -208,24 +333,31 @@ def refresh_token(auth, uid="", enterprise_id="", device_token=""):
     except TencentError as e:
         return False, "刷新异常：%s" % e, {"failure": "network"}
 
+    detail = ""
+    if isinstance(body, dict):
+        msg = body.get("msg") or body.get("message") or body.get("error")
+        if isinstance(msg, str):
+            detail = msg.strip()[:200]
+
     if status >= 400:
         if status == 429:
             return False, "令牌刷新接口限流（HTTP 429），稍后重试", {
-                "failure": "rate_limited", "status": status}
+                "failure": "rate_limited", "status": status, "detail": detail}
         if status in (401, 403):
             return False, "刷新失败（HTTP %s），需要重新登录" % status, {
-                "failure": "rejected", "status": status}
+                "failure": "rejected", "status": status, "detail": detail}
         if status >= 500:
             return False, "令牌刷新接口异常（HTTP %s），稍后重试" % status, {
-                "failure": "server", "status": status}
+                "failure": "server", "status": status, "detail": detail}
         return False, "刷新失败（HTTP %s），若反复失败需要重新登录" % status, {
-            "failure": "http", "status": status}
+            "failure": "http", "status": status, "detail": detail}
 
     code, data = _envelope(status, body)
     if code != 0:
-        failure = "rejected" if code in (401, 403) else "http"
-        return False, "刷新失败（code=%s），需要重新登录" % code, {
-            "failure": failure, "code": code}
+        failure = "rejected" if code in (401, 403, SESSION_DEAD_CODE) else "http"
+        return False, "刷新失败（code=%s）%s，需要重新登录" % (
+            code, "：%s" % detail if detail else ""), {
+            "failure": failure, "code": code, "detail": detail}
     if not isinstance(data, dict):
         return False, "刷新响应格式异常", {"failure": "invalid_response"}
 
@@ -248,6 +380,92 @@ def refresh_token(auth, uid="", enterprise_id="", device_token=""):
     if isinstance(domain, str) and domain:
         out["domain"] = domain
     return True, "token 已刷新", out
+
+
+def _refresh_token_once(auth, uid="", enterprise_id="", device_token="",
+                        account_path=None):
+    """跨进程文件锁 + 12153 回读磁盘采纳，覆盖一次性 RT 并发轮换。"""
+    refresh = str(auth.get("refreshToken") or "").strip()
+    if not refresh:
+        return False, "该账号没有 refreshToken，需要重新登录", {
+            "failure": "missing_refresh"}
+    try:
+        local_exp = int(auth.get("expiresAt") or 0)
+    except (TypeError, ValueError):
+        local_exp = 0
+
+    locked = False
+    lock_token = ""
+    if account_path:
+        locked, lock_token = _acquire_refresh_lock(account_path)
+        if not locked:
+            newer = _disk_refresh_fields(account_path, refresh, local_exp,
+                                         require_newer=True)
+            if newer:
+                return True, "已采纳其他进程换新的 token", newer
+            return False, "令牌刷新被其他进程占用，请稍后重试", {
+                "failure": "busy"}
+        newer = _disk_refresh_fields(account_path, refresh, local_exp,
+                                     require_newer=True)
+        if newer:
+            return True, "已采纳其他进程换新的 token", newer
+
+    try:
+        ok, message, fields = _refresh_token_core(
+            auth, uid=uid, enterprise_id=enterprise_id,
+            device_token=device_token)
+        if not ok and _is_session_dead_failure(fields) and account_path:
+            newer = _disk_refresh_fields(account_path, refresh)
+            if newer:
+                _apply_refresh_fields(auth, newer)
+                ok, message, fields = _refresh_token_core(
+                    auth, uid=uid, enterprise_id=enterprise_id,
+                    device_token=device_token)
+        return ok, message, fields
+    finally:
+        if locked:
+            _release_refresh_lock(account_path, lock_token)
+
+
+def refresh_token(auth, uid="", enterprise_id="", device_token="",
+                  account_path=None):
+    """用 refreshToken 换新 token，返回 (ok, message, fields)。
+
+    fields 使用账号文件的 snake_case 键，可直接交给 update_tokens。
+    同 UID 刷新单飞：refreshToken 是一次性轮换的，并发刷新会撞
+    12153 invalid_grant 导致整条 RT 链作废。
+    """
+    auth = auth if isinstance(auth, dict) else {}
+    key = str(uid or "").strip() or ("ptr:%s" % id(auth))
+    with _refresh_flights_lock:
+        flight = _refresh_flights.get(key)
+        if flight is None:
+            flight = _RefreshFlight()
+            _refresh_flights[key] = flight
+            leader = True
+        else:
+            leader = False
+
+    if not leader:
+        flight.done.wait()
+        ok, message, fields = flight.result or (
+            False, "刷新未完成", {"failure": "unknown"})
+        _apply_refresh_fields(auth, fields)
+        return ok, message, dict(fields)
+
+    try:
+        result = _refresh_token_once(
+            auth, uid=uid, enterprise_id=enterprise_id,
+            device_token=device_token, account_path=account_path)
+    finally:
+        flight.result = result
+        flight.done.set()
+        with _refresh_flights_lock:
+            if _refresh_flights.get(key) is flight:
+                _refresh_flights.pop(key, None)
+    ok, message, fields = result
+    _apply_refresh_fields(auth, fields)
+    return ok, message, dict(fields)
 
 # ── 账号真实积分余额 ───────────────────────────────────────────
 
@@ -486,7 +704,7 @@ def _credit_error(status, code, body):
             "接口拒绝访问（%s%s），可能权限不足或触发风控" % (
                 tag or "HTTP 403", suffix),
             expired=False, error_kind="permission", http_status=status,
-            code=code, auth_suspect=True, detail=detail)
+            code=code, auth_suspect=False, detail=detail)
     if status == 429 or code == 429:
         return _credit_fail(
             "请求过于频繁（%s%s），请稍后重试" % (tag or "HTTP 429", suffix),

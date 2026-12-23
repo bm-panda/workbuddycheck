@@ -29,10 +29,12 @@ import wb_local  # noqa: E402
 import wb_tencent  # noqa: E402
 
 APP_NAME = "WorkBuddy 自动签到"
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.6.2"
 APP_TAGLINE = "多账号签到 · 成长中心全自动 · 定时无忧"
 
 REFRESH_SKEW = 600
+REFRESH_KEEPALIVE_MAX_AGE = 14 * 86400
+REFRESH_UNKNOWN_EXPIRY_GRACE = 24 * 3600
 ACCOUNT_INTERVAL = 1.5
 LOGIN_TIMEOUT = 900
 
@@ -127,7 +129,7 @@ def _out_text(out):
 
 
 def _refresh_if_needed(item, session):
-    """账号 token 临近过期时自动续期并原子回写。返回 (ok, message)。"""
+    """临近过期或超过保活窗口时自动续期并原子回写。返回 (ok, message)。"""
     if item.get("external"):
         return True, ""
     auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
@@ -135,7 +137,23 @@ def _refresh_if_needed(item, session):
         expires_at = int(auth.get("expiresAt") or 0)
     except (TypeError, ValueError):
         expires_at = 0
-    if expires_at <= 0 or expires_at - time.time() > REFRESH_SKEW:
+    if expires_at > 10 ** 12:
+        expires_at //= 1000
+    now = time.time()
+    path = str(item.get("path") or "")
+    mtime = 0
+    if path:
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            pass
+    near_expiry = expires_at > 0 and expires_at - now <= REFRESH_SKEW
+    stale = False
+    if mtime > 0:
+        stale = now - mtime >= REFRESH_KEEPALIVE_MAX_AGE
+        if expires_at <= 0 and now - mtime >= REFRESH_UNKNOWN_EXPIRY_GRACE:
+            stale = True
+    if not near_expiry and not stale:
         return True, ""
     if not str(auth.get("refreshToken") or "").strip():
         return True, ""
@@ -146,8 +164,13 @@ def _refresh_if_needed(item, session):
         uid=str(account.get("uid") or ""),
         enterprise_id=str(account.get("enterpriseId") or ""),
         device_token=str(session.get("device_token") or ""),
+        account_path=path or None,
     )
     if not ok:
+        failure = str((fields or {}).get("failure") or "")
+        if failure in ("rate_limited", "busy", "server") and (
+                expires_at > now + REFRESH_SKEW):
+            return True, "保活刷新暂不可用（%s），继续使用现有令牌" % message
         return False, message
 
     try:

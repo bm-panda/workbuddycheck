@@ -47,6 +47,11 @@ def _safe_path(filename, auth_dir):
     return os.path.join(auth_dir, name)
 
 
+def account_path(filename, auth_dir=None):
+    """账号文件的完整路径，供刷新单飞与磁盘采纳使用。"""
+    return _safe_path(filename, auth_dir or default_auth_dir())
+
+
 def _atomic_write_json(target, payload):
     directory = os.path.dirname(target) or "."
     os.makedirs(directory, exist_ok=True)

@@ -28,9 +28,9 @@ import wb_tencent
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(HERE)
 UI_DIR = os.path.join(PROJECT_DIR, "ui")
-WINDOW_TITLE = "WorkBuddy 多账号"
+WINDOW_TITLE = "WorkBuddy多账号管理面板"
 # 窗口尺寸只在这里定义一次；页面用 100% 撑满，不写死像素宽高。
-WINDOW_WIDTH = 760
+WINDOW_WIDTH = 940
 WINDOW_HEIGHT = 680
 
 STATIC_FILES = {
@@ -108,6 +108,7 @@ class UISession(object):
         self.local_lock = threading.Lock()
         self.credits_cache = {}
         self.credits_generation = 0
+        self.auth_failures = {}
         self.login = None
         self.run = _idle_run()
         self.run_thread = None
@@ -145,6 +146,43 @@ class UISession(object):
             else:
                 self.credits_cache.clear()
 
+    def _note_auth_failure(self, uid):
+        uid = str(uid or "")
+        if not uid:
+            return 1
+        now = time.time()
+        with self.credits_lock:
+            rec = self.auth_failures.get(uid) or {"n": 0, "at": now}
+            if now - rec["at"] > 7 * 86400:
+                rec = {"n": 0, "at": now}
+            rec["n"] = min(int(rec["n"]) + 1, 99)
+            self.auth_failures[uid] = rec
+            return rec["n"]
+
+    def _clear_auth_failure(self, uid):
+        with self.credits_lock:
+            self.auth_failures.pop(str(uid or ""), None)
+
+    @staticmethod
+    def _exact_401(result):
+        try:
+            status = int(result.get("http_status") or 0)
+            code = int(result.get("code") or 0)
+        except (TypeError, ValueError):
+            return False
+        return status == 401 or code == 401
+
+    @staticmethod
+    def _locally_expired(session):
+        auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
+        try:
+            exp = int(auth.get("expiresAt") or 0)
+        except (TypeError, ValueError):
+            exp = 0
+        if exp > 10 ** 12:
+            exp //= 1000
+        return exp > 0 and time.time() >= exp
+
     def _credit_for(self, item):
         try:
             session = signin.load_session_retry(item["path"])
@@ -152,37 +190,76 @@ class UISession(object):
             return _credit_error_result(
                 "账号文件无法读取（%s: %s）" % (type(e).__name__, e),
                 kind="local")
+        account = session.get("account") if isinstance(session.get("account"), dict) else {}
+        uid = str(account.get("uid") or "")
         result = wb_tencent.fetch_credits(session)
         if result.get("ok") or result.get("unlimited"):
+            self._clear_auth_failure(uid)
             return result
-        if result.get("expired") or result.get("auth_suspect"):
-            return self._retry_credit_after_refresh(item, session, result)
+        if result.get("auth_suspect"):
+            result = self._retry_credit_after_refresh(item, session, result)
+            if result.get("ok"):
+                self._clear_auth_failure(uid)
+                return result
+            definitive = bool(result.pop("auth_definitive", False))
+            if definitive:
+                self._clear_auth_failure(uid)
+                return result
+            if self._locally_expired(session) and result.get("error_kind") in (
+                    "network", "rate_limit", "server", "http", "busy"):
+                result = dict(result)
+                result["expired"] = False
+                result["error_kind"] = "expired"
+                result["message"] = "本地令牌已过期且续期暂不可用：%s" % (
+                    result.get("message") or "")
+                return result
+            if self._exact_401(result):
+                n = self._note_auth_failure(uid)
+                result = dict(result)
+                if n >= 2:
+                    result["expired"] = True
+                    result["error_kind"] = "auth"
+                    result["message"] = "%s（连续 %d 次 401）" % (
+                        result.get("message") or "登录状态已失效", n)
+                else:
+                    result["expired"] = False
+                    result["error_kind"] = "auth_pending"
+                    result["message"] = "%s（等待再次确认）" % (
+                        result.get("message") or "积分查询返回 401")
+            return result
         return result
 
     def _retry_credit_after_refresh(self, item, session, first_result):
-        """401/403 时先用 refreshToken 续期一次并重试；续期失败再区分原因。"""
+        """精确 401 时先用 refreshToken 续期一次并重试；续期失败再区分原因。"""
         auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
         account = session.get("account") if isinstance(session.get("account"), dict) else {}
+        uid = str(account.get("uid") or "")
         ok, message, fields = wb_tencent.refresh_token(
             auth,
-            uid=str(account.get("uid") or ""),
+            uid=uid,
             enterprise_id=str(account.get("enterpriseId") or ""),
             device_token=str(session.get("device_token") or ""),
+            account_path=str(item.get("path") or "") or None,
         )
         fields = fields if isinstance(fields, dict) else {}
         if not ok:
             failure = str(fields.get("failure") or "")
-            if failure in ("network", "rate_limited", "server", "http"):
+            if failure in ("network", "rate_limited", "server", "http",
+                           "busy", "invalid_response"):
                 kind = {
                     "network": "network",
                     "rate_limited": "rate_limit",
                     "server": "server",
                     "http": "http",
+                    "busy": "busy",
+                    "invalid_response": "http",
                 }.get(failure, "unknown")
-                return _credit_error_result(
+                result = _credit_error_result(
                     "令牌续期失败：%s" % message, kind=kind,
-                    status=fields.get("status") or 0,
+                    status=first_result.get("http_status") or fields.get("status") or 0,
                     code=fields.get("code") or 0)
+                result["auth_definitive"] = False
+                return result
             result = dict(first_result)
             result.update({
                 "ok": False,
@@ -191,11 +268,13 @@ class UISession(object):
                 "expired": True,
                 "error_kind": "auth",
                 "auth_suspect": False,
+                "auth_definitive": True,
                 "message": "%s；自动续期失败：%s" % (
                     str(first_result.get("message") or "登录状态已失效"), message),
             })
             return result
 
+        self._clear_auth_failure(uid)
         new_session = dict(session)
         new_auth = dict(auth)
         if fields.get("access_token"):
@@ -214,10 +293,12 @@ class UISession(object):
                 "令牌续期成功但写入账号文件失败（%s: %s）" % (
                     type(e).__name__, e), kind="local")
         retry = wb_tencent.fetch_credits(new_session)
-        if not retry.get("ok") and retry.get("expired") and not retry.get("unlimited"):
+        if not retry.get("ok") and not retry.get("unlimited"):
             retry = dict(retry)
-            retry["message"] = "%s（已自动续期并重试）" % (
-                retry.get("message") or "登录状态已失效")
+            if self._exact_401(retry):
+                retry["auth_definitive"] = True
+                retry["message"] = "%s（已自动续期并重试）" % (
+                    retry.get("message") or "登录状态已失效")
         return retry
 
     def credits_snapshot(self, force=False):
