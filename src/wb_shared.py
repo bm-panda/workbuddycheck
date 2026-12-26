@@ -25,6 +25,8 @@ import time
 PERSONA_FILES = ("IDENTITY.md", "SOUL.md", "USER.md", "BOOTSTRAP.md")
 MEMORY_JSON_RE = re.compile(r"RAW_JSON_START\s*(.*?)\s*RAW_JSON_END", re.S)
 CLOUD_TRANSPORT = "cloud"
+EDGE_SYNC_DB_NAME = "edge-sync-mapping-v4.db"
+EDGE_CHANNEL_PREFIX = "convmsg:"
 
 
 class ShareError(RuntimeError):
@@ -46,6 +48,10 @@ def codebuddy_home():
 
 def workbuddy_db_path():
     return os.path.join(workbuddy_home(), "workbuddy.db")
+
+
+def edge_sync_db_path():
+    return os.path.join(workbuddy_home(), EDGE_SYNC_DB_NAME)
 
 
 def codebuddy_db_path():
@@ -300,18 +306,150 @@ def _table_exists(con, name):
     return row is not None
 
 
+def _edge_mapping(path=None):
+    """只读加载 edge_sync_mapping，返回 {session_id: (conversation_id, msg_channel)}。"""
+    path = path or edge_sync_db_path()
+    if not os.path.isfile(path):
+        return {}
+    uri = "file:" + path.replace(os.sep, "/") + "?mode=ro"
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=5)
+    except sqlite3.Error:
+        return {}
+    try:
+        if not _table_exists(con, "edge_sync_mapping"):
+            return {}
+        return {
+            str(row[0]): (str(row[1] or ""), str(row[2] or ""))
+            for row in con.execute(
+                "SELECT session_id, conversation_id, msg_channel "
+                "FROM edge_sync_mapping")
+        }
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+
+
+def _channel_uid(channel):
+    if isinstance(channel, str) and channel.startswith(EDGE_CHANNEL_PREFIX):
+        tail = channel[len(EDGE_CHANNEL_PREFIX):]
+        return tail or ""
+    return ""
+
+
+def _soft_delete_duplicate_sessions(con, mapping):
+    """对重复落库的活跃会话做软删除，保留最早一条；不物理删除任何数据。"""
+    rows = con.execute(
+        "SELECT id, title, cwd, created_at, COALESCE(transport, '') "
+        "FROM sessions WHERE deleted_at IS NULL"
+    ).fetchall()
+    by_id = {str(row[0]): row for row in rows}
+    groups = {}
+
+    # 1) 同一云端 conversation_id 对应多条本地会话：最精确的重复判定
+    for sid, (conv_id, _channel) in (mapping or {}).items():
+        if not conv_id or sid not in by_id:
+            continue
+        if by_id[sid][4] == CLOUD_TRANSPORT:
+            continue
+        groups.setdefault("conv:" + conv_id, []).append(sid)
+
+    # 2) 无映射的纯本地会话：title + cwd + created_at 完全一致才算重复
+    for sid, row in by_id.items():
+        if sid in (mapping or {}) or row[4] == CLOUD_TRANSPORT:
+            continue
+        title, cwd, created_at = row[1], row[2], row[3]
+        if not title or not cwd or not created_at:
+            continue
+        groups.setdefault("local:%s|%s|%s" % (title, cwd, created_at), []).append(sid)
+
+    duplicates = []
+    for key, sids in groups.items():
+        if len(sids) < 2:
+            continue
+        sids.sort(key=lambda s: (by_id[s][3] or 0, s))
+        duplicates.extend(sids[1:])
+    if not duplicates:
+        return []
+    now_ms = int(time.time() * 1000)
+    con.executemany(
+        "UPDATE sessions SET deleted_at = ? "
+        "WHERE id = ? AND deleted_at IS NULL",
+        [(now_ms, sid) for sid in duplicates])
+    return duplicates
+
+
+def sync_workbuddy_edge_mapping(uid, mapping=None, remove_sids=()):
+    """把 edge_sync_mapping 的 msg_channel 归属对齐到目标 uid。"""
+    result = {"mapped": 0}
+    if not uid:
+        return result
+    if os.environ.get("WORKBUDDY_EDGE_SYNC_PROJECT", "on").strip().lower() in (
+            "off", "0", "false"):
+        return result
+    path = edge_sync_db_path()
+    wb_path = workbuddy_db_path()
+    if not os.path.isfile(path) or not os.path.isfile(wb_path):
+        return result
+    mapping = mapping if mapping is not None else _edge_mapping(path)
+    if not mapping:
+        return result
+    target = EDGE_CHANNEL_PREFIX + uid
+    wb_con = sqlite3.connect("file:" + wb_path.replace(os.sep, "/") + "?mode=ro",
+                             uri=True, timeout=5)
+    try:
+        if not _table_exists(wb_con, "sessions"):
+            return result
+        valid = {
+            str(row[0]) for row in wb_con.execute(
+                "SELECT id FROM sessions WHERE deleted_at IS NULL "
+                "AND COALESCE(transport, '') != ?",
+                (CLOUD_TRANSPORT,))
+        }
+    finally:
+        wb_con.close()
+    sids = [
+        sid for sid, (_conv, channel) in mapping.items()
+        if sid in valid and _channel_uid(channel)
+    ]
+    con = sqlite3.connect(path, timeout=30)
+    try:
+        con.execute("PRAGMA busy_timeout = 30000")
+        with con:
+            if not _table_exists(con, "edge_sync_mapping"):
+                return result
+            if remove_sids:
+                con.executemany(
+                    "DELETE FROM edge_sync_mapping WHERE session_id = ?",
+                    [(sid,) for sid in remove_sids])
+            if not sids:
+                return result
+            for sid in sids:
+                cur = con.execute(
+                    "UPDATE edge_sync_mapping SET msg_channel = ? "
+                    "WHERE session_id = ? AND msg_channel != ?",
+                    (target, sid, target))
+                result["mapped"] += cur.rowcount
+        return result
+    finally:
+        con.close()
+
+
 def sync_workbuddy_conversations(uid):
     """把本地 WorkBuddy 会话索引归属投影到目标 uid（云会话保持不动）。"""
     uid = str(uid or "")
     path = workbuddy_db_path()
-    result = {"sessions": 0, "spaces": 0, "events": 0}
+    result = {"sessions": 0, "spaces": 0, "events": 0, "deduped": [], "edge_mapping": 0}
     if not uid or not os.path.isfile(path):
         return result
+    mapping = _edge_mapping()
     con = sqlite3.connect(path, timeout=30)
     try:
         con.execute("PRAGMA busy_timeout = 30000")
         with con:
             if _table_exists(con, "sessions"):
+                result["deduped"] = _soft_delete_duplicate_sessions(con, mapping)
                 cur = con.execute(
                     "UPDATE sessions SET user_id = ? "
                     "WHERE COALESCE(transport, '') != ?",
@@ -335,6 +473,9 @@ def sync_workbuddy_conversations(uid):
                     "UPDATE automations SET owner_user_id = ? "
                     "WHERE owner_user_id IS NOT NULL AND owner_user_id != ''",
                     (uid,))
+        edge = sync_workbuddy_edge_mapping(
+            uid, mapping, remove_sids=result["deduped"])
+        result["edge_mapping"] = edge["mapped"]
         return result
     finally:
         con.close()
@@ -430,6 +571,8 @@ def snapshot_product(family, record_dir):
     if family == "workbuddy":
         meta["workbuddy_db"] = _snapshot_sqlite(
             workbuddy_db_path(), os.path.join(record_dir, "workbuddy.db"))
+        meta["edge_sync_db"] = _snapshot_sqlite(
+            edge_sync_db_path(), os.path.join(record_dir, EDGE_SYNC_DB_NAME))
         memory_dir = workbuddy_memory_dir()
         if os.path.isdir(memory_dir):
             shutil.copytree(memory_dir, os.path.join(record_dir, "memory"))
@@ -463,6 +606,9 @@ def restore_product(family, record_dir, meta):
         if meta.get("workbuddy_db"):
             _restore_sqlite(
                 os.path.join(record_dir, "workbuddy.db"), workbuddy_db_path())
+        if meta.get("edge_sync_db"):
+            _restore_sqlite(
+                os.path.join(record_dir, EDGE_SYNC_DB_NAME), edge_sync_db_path())
         memory_dest = workbuddy_memory_dir()
         if meta.get("memory"):
             _remove_path(memory_dest)

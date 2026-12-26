@@ -1,6 +1,6 @@
 """WorkBuddy 多账号管理窗口。
 
-本地起一个只监听 127.0.0.1 的 HTTP 服务，页面交给 webview-cli 加载：
+本地起一个只监听 127.0.0.1 的 HTTP 服务，页面交给 htmlinvoke 加载：
 账号列表、登录、运行签到都在同一个窗口里完成。
 
 作者：88lin
@@ -29,6 +29,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(HERE)
 UI_DIR = os.path.join(PROJECT_DIR, "ui")
 WINDOW_TITLE = "WorkBuddy多账号管理面板"
+WINDOW_ICON = os.path.join(PROJECT_DIR, "imgs", "workbuddy.png")
 # 窗口尺寸只在这里定义一次；页面用 100% 撑满，不写死像素宽高。
 WINDOW_WIDTH = 940
 WINDOW_HEIGHT = 680
@@ -381,6 +382,7 @@ class UISession(object):
         return result
 
     def local_import(self, target):
+        self._ensure_idle("正在执行签到，请等待完成后再导入本机账号")
         with self.local_lock:
             filename, existed = wb_local.import_local(
                 str(target or ""), self.accounts_dir)
@@ -581,6 +583,9 @@ class UISession(object):
         mode = str(mode or "")
         if mode not in RUN_MODES:
             raise ValueError("未知运行模式：%s" % mode)
+        if not self.local_lock.acquire(blocking=False):
+            raise RuntimeError("正在切换本机账号，请等待完成后再签到")
+        self.local_lock.release()
         with self.run_lock:
             if self.run.get("status") == "running":
                 raise RuntimeError("正在执行签到，请等待当前任务完成")
@@ -780,7 +785,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class LocalServer(object):
-    """绑定 127.0.0.1:0，向 webview-cli 提供页面与 API。"""
+    """绑定 127.0.0.1:0，向 htmlinvoke 提供页面与 API。"""
 
     def __init__(self, session):
         self.session = session
@@ -808,11 +813,11 @@ class LocalServer(object):
             self.httpd.server_close()
 
 
-def _find_webview(env):
+def _find_htmlinvoke(env):
     binaries = (env or {}).get("binaries")
     if isinstance(binaries, dict):
-        group = binaries.get("webview-cli")
         values = []
+        group = binaries.get("htmlinvoke")
         if isinstance(group, dict):
             values.extend(group.values())
         elif isinstance(group, str):
@@ -820,16 +825,7 @@ def _find_webview(env):
         for value in values:
             if isinstance(value, str) and value and os.path.exists(value):
                 return value
-        for value in binaries.values():
-            if isinstance(value, dict):
-                values.extend(value.values())
-            elif isinstance(value, str):
-                values.append(value)
-        for value in values:
-            if (isinstance(value, str) and value and os.path.exists(value)
-                    and "webview" in os.path.basename(value).lower()):
-                return value
-    return shutil.which("webview-cli") or "webview-cli"
+    return shutil.which("htmlinvoke") or "htmlinvoke"
 
 
 def open_window(env, accounts_dir, run_accounts):
@@ -839,8 +835,11 @@ def open_window(env, accounts_dir, run_accounts):
     base_url = server.start()
     page_url = base_url + "?token=" + quote(session.token, safe="")
 
-    cmd = [_find_webview(env), "--title", WINDOW_TITLE,
+    cmd = [_find_htmlinvoke(env), "open", "--wait", "--wait-timeout-ms", "0",
+           "--title", WINDOW_TITLE,
            "--width", str(WINDOW_WIDTH), "--height", str(WINDOW_HEIGHT)]
+    if os.path.isfile(WINDOW_ICON):
+        cmd.extend(["--icon", WINDOW_ICON])
     if os.environ.get("WORKBUDDY_UI_DEVTOOLS") == "1":
         cmd.append("--devtools")
     cmd.append(page_url)
@@ -856,7 +855,7 @@ def open_window(env, accounts_dir, run_accounts):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except FileNotFoundError:
-        return 2, "未找到 webview-cli，请重新安装或更新脚本以获取窗口组件"
+        return 2, "未找到 htmlinvoke，请更新或重新安装脚本"
     except Exception as e:  # noqa: BLE001
         return 2, "启动窗口失败（%s: %s）" % (type(e).__name__, e)
     finally:

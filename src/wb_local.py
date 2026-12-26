@@ -875,9 +875,10 @@ def switch(target_id, filename, accounts_dir=None, restart=True):
     if restart:
         stopped = _stop_running_members(members, "切换")
     record = None
+    projection = {}
     try:
         record = _create_record(family, target_id, filename, uid, nickname)
-        wb_shared.project_account(family, uid)
+        projection = wb_shared.project_account(family, uid)
         for member, session in built:
             path = target_path(member)
             _retire_logout_marker(path)
@@ -919,6 +920,9 @@ def switch(target_id, filename, accounts_dir=None, restart=True):
             notes.append("已写入登录，重启客户端后生效")
         else:
             notes.append("下次启动生效")
+    deduped = (projection.get("conversations") or {}).get("deduped") or []
+    if deduped:
+        notes.append("已收敛重复会话 %d 条" % len(deduped))
     message += "；" + "；".join(notes)
     return {
         "ok": True,

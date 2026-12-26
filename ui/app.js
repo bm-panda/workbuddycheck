@@ -561,7 +561,7 @@
       remove.type = 'button';
       remove.className = 'ghost tiny';
       remove.textContent = '移除';
-      remove.disabled = state.running;
+      remove.disabled = state.running || state.local.busy;
       remove.addEventListener('click', function () {
         handleRemove(account, remove);
       });
@@ -607,8 +607,8 @@
     if (!button) {
       return;
     }
-    button.disabled = state.running || state.creditsLoading ||
-      !state.accounts.length;
+    button.disabled = state.running || state.local.busy ||
+      state.creditsLoading || !state.accounts.length;
     button.textContent = state.creditsLoading ? '查询中' : '刷新积分';
   }
 
@@ -640,7 +640,7 @@
       renderAccounts();
       return;
     }
-    if (state.running) {
+    if (state.running || state.local.busy) {
       return;
     }
     if (state.creditsLoading && !force) {
@@ -881,7 +881,7 @@
   }
 
   function openLocal() {
-    if (state.running) {
+    if (state.running || state.local.busy) {
       return;
     }
     state.local.returnFocus = document.activeElement;
@@ -909,9 +909,11 @@
     }
     state.local.busy = true;
     closeLocal();
+    syncMainControls();
     log('info', (label || '本机操作') + '：开始执行…');
     api(path, {method: 'POST', body: body}).then(function (res) {
       state.local.busy = false;
+      syncMainControls();
       log('ok', (label || '本机操作') + '：' + (res.message || '操作完成'));
       loadLocalTargets().then(function (data) {
         if (!data || !data.shared) {
@@ -925,6 +927,7 @@
       loadAccounts(true);
     }, function (e) {
       state.local.busy = false;
+      syncMainControls();
       log('error', (label || '本机操作') + '失败：' + e.message);
       renderLocalTargets();
     });
@@ -990,7 +993,7 @@
   }
 
   function handleRemove(account, button) {
-    if (state.running) {
+    if (state.running || state.local.busy) {
       return;
     }
     if (state.removeFile !== account.file) {
@@ -1015,26 +1018,31 @@
     });
   }
 
-  function setRunningUI(running) {
-    state.running = running;
-    el('btn-local').disabled = running;
-    el('btn-add').disabled = running;
-    el('btn-run').disabled = running;
-    el('mode').disabled = running;
-    el('btn-run').textContent = running ? '正在执行' :
+  function syncMainControls() {
+    var locked = state.running || state.local.busy;
+    el('btn-local').disabled = locked;
+    el('btn-add').disabled = locked;
+    el('btn-run').disabled = locked;
+    el('mode').disabled = locked;
+    el('btn-run').textContent = state.running ? '正在执行' :
       (state.hasRun ? '再次运行' : '开始签到');
     var removeButtons = document.querySelectorAll('.account-item button');
     for (var i = 0; i < removeButtons.length; i++) {
-      removeButtons[i].disabled = running;
+      removeButtons[i].disabled = locked;
     }
     updateCreditsButton();
     var dot = el('term-dot');
     if (dot) {
-      dot.classList.toggle('active', !!running);
+      dot.classList.toggle('active', !!locked);
     }
     if (!el('local-overlay').hidden) {
       renderLocalTargets();
     }
+  }
+
+  function setRunningUI(running) {
+    state.running = running;
+    syncMainControls();
   }
 
   function runItemState(item) {
@@ -1120,7 +1128,7 @@
   }
 
   function startRun() {
-    if (state.running) {
+    if (state.running || state.local.busy) {
       return;
     }
     state.runLoggedStart = false;
@@ -1141,7 +1149,7 @@
   }
 
   function openLogin() {
-    if (state.running) {
+    if (state.running || state.local.busy) {
       return;
     }
     state.login.returnFocus = document.activeElement;

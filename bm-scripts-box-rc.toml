@@ -4,7 +4,7 @@
 id = "1d714272-65b3-4887-bc21-dc36957f6ee1"
 name = "WorkBuddy多账号签到"
 desc = "WorkBuddy 多账号每日自动签到领积分脚本 | 成长中心旅行礼物全自动,窗口内管理账号、查看实时积分、一键切换本机客户端账号"
-version = "1.6.2"
+version = "1.6.3"
 icon = "./imgs/workbuddy.png"
 
 [bmscriptsbox.runtime]
@@ -12,7 +12,7 @@ language = "python"
 language_version = ">=3.8"
 entry = "src/main.py"
 terminal = "never"
-binaries = [{ name = "webview-cli" }]
+binaries = [{ name = "htmlinvoke" }]
 
 [[bmscriptsbox.params]]
 name = "mode"
