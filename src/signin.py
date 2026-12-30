@@ -355,15 +355,24 @@ def _registry_workbuddy_exe():
                         name = winreg.EnumKey(key, i)
                         with winreg.OpenKey(key, name) as sub:
                             display = winreg.QueryValueEx(sub, "DisplayName")[0]
-                            if not isinstance(display, str) or "WorkBuddy" not in display:
+                            if not isinstance(display, str):
                                 continue
-                            if "manager" in display.lower():
+                            low = display.lower()
+                            # CodeBuddy CN 的卸载名是 "WorkBuddy Code CN (User)"，
+                            # 含 WorkBuddy 字样但运行时没有 electron_browser_workbuddy_storage，
+                            # 必须排除，否则会拿 CodeBuddy 去解 WorkBuddy 的加密凭据。
+                            if ("workbuddy" not in low or "codebuddy" in low
+                                    or "workbuddy code" in low):
+                                continue
+                            if any(w in low for w in ("manager", "extension", "cli")):
                                 continue
                             for field in ("DisplayIcon", "InstallLocation"):
                                 try:
                                     candidate = _clean_registry_path(
                                         winreg.QueryValueEx(sub, field)[0])
                                 except OSError:
+                                    continue
+                                if candidate and "codebuddy" in candidate.lower():
                                     continue
                                 if candidate and os.path.isfile(candidate):
                                     return os.path.abspath(candidate)
@@ -387,6 +396,8 @@ def _versioned_app_exe(launcher):
         def key(name):
             return tuple(int(x) for x in re.findall(r"\d+", name)[:4])
         for name in sorted(os.listdir(versions), key=key, reverse=True):
+            if name.startswith("."):
+                continue
             candidates.append(os.path.join(versions, name, "WorkBuddy-app.exe"))
     for path in candidates:
         if os.path.isfile(path):
@@ -626,13 +637,21 @@ def find_auth_file():
     home = os.path.expanduser("~")
     local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
     xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    new_desktop = os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info")
+    legacy_desktop = os.path.join(local, AUTH_BASENAME)
     candidates = [
-        os.path.join(local, AUTH_BASENAME),                                  # Windows 桌面端
+        os.path.join(local, AUTH_BASENAME),                                  # Windows 桌面端（旧路径）
         os.path.join(home, "Library", "Application Support", AUTH_BASENAME),  # macOS 桌面端
         os.path.join(xdg_data, CLI_AUTH_BASENAME),                           # Linux CodeBuddy CLI
         os.path.join(home, ".config", AUTH_BASENAME),                        # Linux（旧猜测，保留）
-        os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info"),  # 兜底
+        new_desktop,                                                        # WorkBuddy 5.13.1+ 新路径
     ]
+    if os.path.isfile(new_desktop) and (
+            os.path.exists(new_desktop + ".migrated")
+            or not os.path.isfile(legacy_desktop)):
+        # 已迁移到新路径时优先读新会话，避免读到旧路径残留的其它账号 token
+        candidates.remove(new_desktop)
+        candidates.insert(0, new_desktop)
     for c in candidates:
         if os.path.exists(c):
             return c, candidates

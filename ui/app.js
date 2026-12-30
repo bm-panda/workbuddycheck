@@ -358,6 +358,55 @@
     return {text: message, level: level, title: message};
   }
 
+  function formatQuotaDuration(leftSeconds) {
+    var s = Math.floor(Number(leftSeconds || 0));
+    if (s <= 0) {
+      return '';
+    }
+    if (s < 60) {
+      return '不到1分钟';
+    }
+    if (s < 3600) {
+      return Math.floor(s / 60) + '分钟';
+    }
+    var h = Math.floor(s / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    if (s < 86400) {
+      return h + '小时' + (m ? m + '分' : '');
+    }
+    return Math.floor(s / 86400) + '天' + (h % 24 ? (h % 24) + '小时' : '');
+  }
+
+  function modelQuotaViews(account) {
+    var result = state.credits[account.file];
+    if (!result || !result.model_quotas || !result.model_quotas.length) {
+      return [];
+    }
+    var now = Date.now() / 1000;
+    var out = [];
+    result.model_quotas.forEach(function (q) {
+      if (!q || q.model !== 'hy4.1-flash' || q.status !== 'exhausted') {
+        return;
+      }
+      var at = Number(q.reset_at || 0);
+      var leftEx = at - now;
+      if (at && leftEx <= 0) {
+        return;
+      }
+      var text = 'hy4.1-flash 额度已用完';
+      if (at) {
+        text += '，' + formatShortTime(at) + ' 恢复' +
+          (leftEx > 0 ? '（剩 ' + formatQuotaDuration(leftEx) + '）' : '');
+      }
+      var title = 'hy4.1-flash 模型额度已用完';
+      if (at) {
+        title += '\n恢复时间：' + formatTime(at);
+      }
+      out.push({text: text, level: 'urgent', title: title});
+    });
+    return out;
+  }
+
   function expiryState(account) {
     var result = state.credits[account.file];
     if (!result || !result.ok || result.unlimited) {
@@ -570,6 +619,15 @@
       main.appendChild(credit);
       main.appendChild(remove);
       row.appendChild(main);
+
+      var quotaViews = modelQuotaViews(account);
+      quotaViews.forEach(function (qv) {
+        var qEl = document.createElement('div');
+        qEl.className = 'account-details account-quota ' + qv.level;
+        qEl.textContent = qv.text;
+        qEl.title = qv.title;
+        row.appendChild(qEl);
+      });
 
       var expiry = expiryState(account);
       if (expiry) {

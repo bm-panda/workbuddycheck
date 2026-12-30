@@ -185,6 +185,25 @@ class UISession(object):
         return exp > 0 and time.time() >= exp
 
     def _credit_for(self, item):
+        result = self._fetch_credit_with_auth(item)
+        result = dict(result)
+        # 附带免费模型额度与重置时间（只读进度接口，不发聊天、不主动刷新 token）。
+        # 已确认需重登的账号不额外请求额度接口。
+        if result.get("expired") and result.get("error_kind") == "auth":
+            result["model_quotas"] = []
+            result["model_quota_ok"] = False
+            return result
+        try:
+            fresh = signin.load_session_retry(item["path"])
+            quota = wb_tencent.fetch_model_quotas(fresh)
+            result["model_quotas"] = quota.get("items") or []
+            result["model_quota_ok"] = bool(quota.get("ok"))
+        except Exception:  # noqa: BLE001
+            result["model_quotas"] = []
+            result["model_quota_ok"] = False
+        return result
+
+    def _fetch_credit_with_auth(self, item):
         try:
             session = signin.load_session_retry(item["path"])
         except Exception as e:  # noqa: BLE001
@@ -228,13 +247,45 @@ class UISession(object):
                     result["message"] = "%s（等待再次确认）" % (
                         result.get("message") or "积分查询返回 401")
             return result
+        if result.get("expired") and result.get("error_kind") == "auth":
+            # 已确认的会话撤销/12153（不经 auth_suspect 重试）：直接给出需重登结论
+            self._clear_auth_failure(uid)
         return result
 
     def _retry_credit_after_refresh(self, item, session, first_result):
-        """精确 401 时先用 refreshToken 续期一次并重试；续期失败再区分原因。"""
+        """精确 401 时先用 refreshToken 续期一次并重试；续期失败再区分原因。
+
+        若账号正登在运行中的本机客户端里：不调用 refresh_token 顶客户端 RT，
+        只同步客户端已换新的 token 重查一次。
+        """
         auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
         account = session.get("account") if isinstance(session.get("account"), dict) else {}
         uid = str(account.get("uid") or "")
+        holders = wb_local.running_client_holders(uid)
+        if holders:
+            names = "、".join(sorted({str(h["name"]) for h in holders}))
+            try:
+                wb_local.sync_account_from_local(uid, self.accounts_dir)
+                new_session = signin.load_session_retry(item["path"])
+            except Exception as e:  # noqa: BLE001
+                result = _credit_error_result(
+                    "该账号正由本机客户端（%s）在线持有，同步最新令牌失败（%s），未主动刷新 RT；请稍后重试"
+                    % (names, e), kind="gateway", status=0)
+                result["auth_definitive"] = True
+                return result
+            new_auth = new_session.get("auth") if isinstance(new_session.get("auth"), dict) else {}
+            new_at = str(new_auth.get("accessToken") or "")
+            old_at = str(auth.get("accessToken") or "")
+            if new_at and new_at != old_at:
+                retry = wb_tencent.fetch_credits(new_session)
+                if retry.get("ok") or retry.get("unlimited"):
+                    self._clear_auth_failure(uid)
+                    return retry
+            result = _credit_error_result(
+                "该账号正由本机客户端（%s）在线持有，脚本未主动刷新 RT；请稍后刷新重试" % names,
+                kind="gateway", status=0)
+            result["auth_definitive"] = True
+            return result
         ok, message, fields = wb_tencent.refresh_token(
             auth,
             uid=uid,
@@ -245,6 +296,13 @@ class UISession(object):
         fields = fields if isinstance(fields, dict) else {}
         if not ok:
             failure = str(fields.get("failure") or "")
+            if failure == "restricted":
+                result = _credit_error_result(
+                    message or "账号访问受限（安全策略/风控），请在官方客户端核实",
+                    kind="permission", status=fields.get("status") or 403,
+                    code=fields.get("code") or 0)
+                result["auth_definitive"] = True
+                return result
             if failure in ("network", "rate_limited", "server", "http",
                            "busy", "invalid_response"):
                 kind = {

@@ -128,10 +128,24 @@ def _out_text(out):
     return str(out.get("result") or "完成")
 
 
-def _refresh_if_needed(item, session):
-    """临近过期或超过保活窗口时自动续期并原子回写。返回 (ok, message)。"""
-    if item.get("external"):
-        return True, ""
+def _persist_refresh_fields(item, session, fields):
+    """把刷新返回的新 token 原子回写池文件并同步到内存 session。"""
+    auth_dir = os.path.dirname(os.path.abspath(item["path"]))
+    wb_accounts.update_tokens(item["file"], fields, auth_dir)
+
+    mapping = {
+        "access_token": "accessToken",
+        "refresh_token": "refreshToken",
+        "expires_at": "expiresAt",
+        "domain": "domain",
+    }
+    auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
+    for key, value in fields.items():
+        if key in mapping:
+            auth[mapping[key]] = value
+
+
+def _session_expires_at(session):
     auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
     try:
         expires_at = int(auth.get("expiresAt") or 0)
@@ -139,6 +153,33 @@ def _refresh_if_needed(item, session):
         expires_at = 0
     if expires_at > 10 ** 12:
         expires_at //= 1000
+    return expires_at
+
+
+def _adopt_local_tokens(item, session):
+    """从本机客户端同步最新 token 到池并刷新内存 session；返回 (ok, error)。"""
+    uid = str(item.get("uid") or "")
+    accounts_dir = os.path.dirname(os.path.abspath(item["path"]))
+    try:
+        wb_local.sync_account_from_local(uid, accounts_dir)
+        fresh = signin.load_session_retry(item["path"])
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
+    session.clear()
+    session.update(fresh)
+    return True, ""
+
+
+def _refresh_if_needed(item, session):
+    """临近过期或超过保活窗口时自动续期并原子回写。返回 (ok, message)。
+
+    若该账号正登在运行中的本机客户端里：续期归客户端负责，脚本只同步其最新
+    token 使用，绝不自己调 refresh_token 顶掉客户端的 RT。
+    """
+    if item.get("external"):
+        return True, ""
+    auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
+    expires_at = _session_expires_at(session)
     now = time.time()
     path = str(item.get("path") or "")
     mtime = 0
@@ -155,10 +196,23 @@ def _refresh_if_needed(item, session):
             stale = True
     if not near_expiry and not stale:
         return True, ""
+
+    account = session.get("account") if isinstance(session.get("account"), dict) else {}
+    uid = str(item.get("uid") or account.get("uid") or "")
+    holders = wb_local.running_client_holders(uid)
+    if holders:
+        names = "、".join(sorted({str(h["name"]) for h in holders}))
+        _ok, err = _adopt_local_tokens(item, session)
+        if _session_expires_at(session) > time.time() + 30:
+            return True, "本机客户端（%s）在线，已沿用其最新令牌（脚本不主动续期）" % names
+        return False, (
+            "本机客户端（%s）正在运行该账号，但本地令牌已过期或读取失败（%s）；"
+            "为避免并发刷新顶掉客户端登录，脚本本次不主动续期，请稍后待客户端自动续期后重试"
+        ) % (names, err or "客户端可能正在续期")
+
     if not str(auth.get("refreshToken") or "").strip():
         return True, ""
 
-    account = session.get("account") if isinstance(session.get("account"), dict) else {}
     ok, message, fields = wb_tencent.refresh_token(
         auth,
         uid=str(account.get("uid") or ""),
@@ -174,21 +228,29 @@ def _refresh_if_needed(item, session):
         return False, message
 
     try:
-        auth_dir = os.path.dirname(os.path.abspath(item["path"]))
-        wb_accounts.update_tokens(item["file"], fields, auth_dir)
+        _persist_refresh_fields(item, session, fields)
     except Exception as e:  # noqa: BLE001
         return False, "token 已刷新但回写失败（%s: %s）" % (type(e).__name__, e)
-
-    mapping = {
-        "access_token": "accessToken",
-        "refresh_token": "refreshToken",
-        "expires_at": "expiresAt",
-        "domain": "domain",
-    }
-    for key, value in fields.items():
-        if key in mapping:
-            auth[mapping[key]] = value
     return True, message
+
+
+def _out_http_code(out):
+    if not isinstance(out, dict):
+        return 0
+    for key in ("http",):
+        try:
+            val = int(out.get(key) or 0)
+            if val:
+                return val
+        except (TypeError, ValueError):
+            pass
+    status = out.get("status")
+    if isinstance(status, dict):
+        try:
+            return int(status.get("http") or 0)
+        except (TypeError, ValueError):
+            return 0
+    return 0
 
 
 def _execute_account(mode, item):
@@ -204,8 +266,9 @@ def _execute_account(mode, item):
         try:
             wb_local.sync_account_from_local(
                 str(item["uid"]), os.path.dirname(os.path.abspath(item["path"])))
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            print("⚠️ %s 本机令牌同步回池未完成：%s" % (_display_name(item), e),
+                  file=sys.stderr, flush=True)
 
     try:
         session = signin.load_session_retry(item["path"])
@@ -221,7 +284,63 @@ def _execute_account(mode, item):
 
     try:
         signin._start_budget(mode)
-        return signin.run_account(mode, session)
+        code, out = signin.run_account(mode, session)
+
+        # 服务端明确报 401 但本地 exp 尚未到时，先尝试一次 RT 续期并重试一次；
+        # 若 RT 已被撤销（rejected）则直接提示重登，不重放旧 RT。
+        if (mode != "doctor" and not item.get("external")
+                and code != 0 and _out_http_code(out) == 401
+                and signin._budget_left() > 10):
+            account = session.get("account") if isinstance(session.get("account"), dict) else {}
+            uid = str(item.get("uid") or account.get("uid") or "")
+            holders = wb_local.running_client_holders(uid)
+            if holders:
+                # 在线客户端持有该号：只同步客户端换新的 token 再重试一次，不动 RT
+                old_at = str((session.get("auth") or {}).get("accessToken") or "")
+                adopt_ok, adopt_err = _adopt_local_tokens(item, session)
+                new_at = str((session.get("auth") or {}).get("accessToken") or "")
+                if adopt_ok and new_at and new_at != old_at:
+                    signin._start_budget(mode)
+                    return signin.run_account(mode, session)
+                names = "、".join(sorted({str(h["name"]) for h in holders}))
+                out = dict(out)
+                out["report"] = (
+                    "%s；该账号正由本机客户端（%s）在线持有，脚本未主动刷新 RT，"
+                    "请稍后待客户端自动续期后重试" % (
+                        out.get("report") or "HTTP 401", names)) if adopt_ok else (
+                    "%s；同步本机客户端最新令牌失败（%s），脚本未主动刷新 RT" % (
+                        out.get("report") or "HTTP 401", adopt_err))
+                return 1, out
+
+            auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
+            ok, message, fields = wb_tencent.refresh_token(
+                auth,
+                uid=str(account.get("uid") or ""),
+                enterprise_id=str(account.get("enterpriseId") or ""),
+                device_token=str(session.get("device_token") or ""),
+                account_path=str(item.get("path") or "") or None,
+            )
+            if ok:
+                try:
+                    _persist_refresh_fields(item, session, fields)
+                except Exception as e:  # noqa: BLE001
+                    return 1, {"result": "AUTH_ERROR",
+                               "report": "令牌已续期但回写账号文件失败（%s），请重试" % e,
+                               "needs_attention": True}
+                signin._start_budget(mode)
+                code, out = signin.run_account(mode, session)
+            elif fields.get("failure") == "rejected":
+                return 1, {
+                    "result": "AUTH_ERROR",
+                    "report": "登录凭证已被服务端撤销或失效，请重新扫码登录",
+                    "needs_attention": True,
+                }
+            elif fields.get("failure") == "restricted":
+                return 1, {
+                    "result": "FORBIDDEN", "http": 403,
+                    "report": message, "needs_attention": True,
+                }
+        return code, out
     except signin.AuthError as e:
         return 1, e.output()
     except Exception as e:  # noqa: BLE001

@@ -10,9 +10,11 @@
 不包含代理、分组、风控暂停等管理端能力。
 """
 
+import base64
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -113,20 +115,29 @@ def _parse(raw):
         return {"raw": raw[:500]}
 
 
-def _request(url, method="GET", headers=None, payload=None, timeout=REQUEST_TIMEOUT):
+def _request_ex(url, method="GET", headers=None, payload=None, timeout=REQUEST_TIMEOUT):
+    """同 _request，但额外返回响应头 dict（认证信号常藏在 WWW-Authenticate 里）。"""
     data = None
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, _parse(resp.read().decode("utf-8", "replace"))
+            hdrs = {k: v for k, v in resp.headers.items()}
+            return resp.status, hdrs, _parse(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
-        return e.code, _parse(e.read().decode("utf-8", "replace"))
+        hdrs = {k: v for k, v in e.headers.items()} if e.headers else {}
+        return e.code, hdrs, _parse(e.read().decode("utf-8", "replace"))
     except urllib.error.URLError as e:
         raise TencentError("网络不可达：%s" % (e.reason,))
     except Exception as e:  # noqa: BLE001
         raise TencentError("请求失败：%s: %s" % (type(e).__name__, e))
+
+
+def _request(url, method="GET", headers=None, payload=None, timeout=REQUEST_TIMEOUT):
+    status, _hdrs, body = _request_ex(
+        url, method=method, headers=headers, payload=payload, timeout=timeout)
+    return status, body
 
 
 def _envelope(status, body):
@@ -137,6 +148,180 @@ def _envelope(status, body):
             code = -1
         return code, body.get("data")
     return status, body
+
+
+# ── 认证信号分类（对齐 workbuddy-manager 2.19.2 upstreamerrors.auth_signal） ──
+
+_HTML_RE = re.compile(r"<(?:html|!doctype\s+html)(?:\s+[^<>]*)?>", re.I)
+_TOKEN_RE = re.compile(
+    r"\b(?:(?:access|refresh|invalid|bearer)[ _-]?token|credentials?|"
+    r"token (?:has been |has |was |is )?(?:revoked|expired))\b|令牌|凭证|憑證|token已")
+_RESTRICT_MSG_RE = re.compile(
+    r"账[号户]访问受限|帳[號戶]訪問受限|account access (?:is )?restricted"
+    r"|账号因安全策略限制|帳號因安全策略限制")
+
+
+def _header_get(headers, name):
+    if not isinstance(headers, dict):
+        return ""
+    low = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == low:
+            return str(v or "")
+    return ""
+
+
+def _is_html_doc(text):
+    prefix = text.lstrip(" \t\r\n\xef\xbb\xbf")
+    for _ in range(10):
+        if not prefix.startswith("<!--"):
+            break
+        end = prefix.find("-->")
+        if end < 0:
+            break
+        prefix = prefix[end + 3:].lstrip()
+    return bool(_HTML_RE.search(prefix[:4096]))
+
+
+def _token_signal(text, explicit=False):
+    if not explicit and not _TOKEN_RE.search(text):
+        return ""
+    revoked = bool(re.search(r"\brevoked\b|撤销|吊销|撤銷|吊銷", text))
+    expired = bool(re.search(r"\bexpired\b|过期|過期", text))
+    if revoked == expired or re.search(
+            r"\b(?:not|never) (?:revoked|expired)\b|未撤销|未过期|未吊销", text):
+        return ""
+    return "token_revoked" if revoked else "token_expired"
+
+
+def _bearer_signal(headers):
+    value = _header_get(headers, "www-authenticate")
+    if not value or len(value) > 8192 or "bearer" not in value.lower():
+        return ""
+    err_m = re.search(r'\berror\s*=\s*"([^"]*)"', value, re.I)
+    desc_m = re.search(r'\berror_description\s*=\s*"([^"]*)"', value, re.I)
+    err = err_m.group(1).strip().lower() if err_m else ""
+    desc = desc_m.group(1).strip() if desc_m else ""
+    if err != "invalid_token" and not desc:
+        return ""
+    if err == "invalid_token":
+        sig = _token_signal(desc, explicit=True)
+        if sig:
+            return sig
+    return _token_signal(desc) or ("auth_rejected" if err == "invalid_token" else "")
+
+
+def classify_auth_signal(status, body, headers=None):
+    """返回 token_revoked / token_expired / session_dead / account_restricted /
+    auth_rejected / auth_gateway_unavailable / "" 之一。"""
+    if status not in (200, 400, 401, 403):
+        return ""
+    text = ""
+    if isinstance(body, dict) and isinstance(body.get("raw"), str):
+        text = body["raw"]
+    if status in (401, 403) and text and _is_html_doc(text):
+        return _bearer_signal(headers) or "auth_gateway_unavailable"
+
+    obj = body if isinstance(body, dict) and "raw" not in body else None
+    codes = set()
+    messages = []
+    bearer = _bearer_signal(headers) if status == 401 else ""
+
+    def collect(node):
+        if not isinstance(node, dict):
+            return
+        for key in ("code", "errCode", "errcode", "error_code"):
+            val = node.get(key)
+            if type(val) in (int, str):
+                codes.add(str(val).strip().lower())
+        for key in ("message", "msg", "error_description", "displayMsg", "displayTips"):
+            val = node.get(key)
+            if isinstance(val, str):
+                messages.append(val[:512].lower())
+
+    if obj is not None:
+        collect(obj)
+        err = obj.get("error")
+        if isinstance(err, str):
+            codes.add(err.strip().lower())
+            messages.append(err[:512].lower())
+        for sub in (err, obj.get("data"), obj.get("extError")):
+            collect(sub)
+        if obj.get("externalRevocation") is True:
+            codes.add("token_revoked")
+        for sub in (err, obj.get("data")):
+            if isinstance(sub, dict) and sub.get("externalRevocation") is True:
+                codes.add("token_revoked")
+    elif status in (401, 403) and text:
+        messages.append(text[:512].lower())
+
+    msg = "\n".join(messages)
+    if bearer:
+        codes.add(bearer)
+    if ("account_restricted" in codes
+            or ("11140" in codes and any(m in msg for m in (
+                "unusual activity", "abnormal activity", "异常行为", "異常行為",
+                "安全策略限制", "request illegal", "account banned")))
+            or _RESTRICT_MSG_RE.search(msg)):
+        return "account_restricted"
+    if "token_revoked" in codes:
+        return "token_revoked"
+    if (codes & {"session_dead", "12153", "invalid_grant"}
+            or "offline user session not found" in msg
+            or re.match(r"^\s*(?:code\s*[:=]\s*)?12153(?:\s|[:：]|$)", msg)):
+        return "session_dead"
+    if codes & {"token_expired", "expired_token"}:
+        return "token_expired"
+    if status == 401 or codes & {"401", "auth_rejected", "unauthorized", "invalid_token"}:
+        return "auth_rejected"
+    return ""
+
+
+def _business_codes(body):
+    out = set()
+    if isinstance(body, dict):
+        for node in (body, body.get("error"), body.get("data")):
+            if isinstance(node, dict):
+                for key in ("code", "errCode", "errcode", "error_code"):
+                    val = node.get(key)
+                    if type(val) in (int, str):
+                        try:
+                            out.add(int(str(val).strip()))
+                        except ValueError:
+                            pass
+    return out
+
+
+def _retry_after_seconds(headers, body):
+    raw = _header_get(headers, "retry-after").strip()
+    wait = 0
+    if raw.isdigit():
+        wait = int(raw[:8])
+    if not wait and isinstance(body, dict):
+        for node in (body, body.get("data")):
+            if isinstance(node, dict):
+                for key in ("retry_after", "retryAfter"):
+                    val = node.get(key)
+                    try:
+                        v = int(val)
+                        if v > 0:
+                            wait = v
+                            break
+                    except (TypeError, ValueError):
+                        pass
+    return max(300, min(wait, 21600)) if wait else 300
+
+
+def is_refresh_locked(account_path):
+    """账号是否正被其它进程持有刷新锁（陈旧锁文件不算）。"""
+    if not account_path:
+        return False
+    lock = _refresh_lock_path(account_path)
+    try:
+        age = time.time() - os.path.getmtime(lock)
+    except OSError:
+        return False
+    return age <= REFRESH_LOCK_STALE
 
 
 def start_login():
@@ -306,14 +491,19 @@ def _disk_refresh_fields(account_path, current_refresh,
 
 def _is_session_dead_failure(fields):
     fields = fields if isinstance(fields, dict) else {}
+    failure = str(fields.get("failure") or "")
+    if failure in ("rate_limited", "server", "network", "busy", "restricted"):
+        return False
     code = fields.get("code")
+    signal = str(fields.get("auth_signal") or "")
     detail = str(fields.get("detail") or "").lower()
     return (
-        code == SESSION_DEAD_CODE
+        failure == "rejected"
+        or signal in ("token_revoked", "session_dead")
+        or code == SESSION_DEAD_CODE
         or str(SESSION_DEAD_CODE) in detail
         or "invalid_grant" in detail
         or "revoked" in detail
-        or fields.get("status") in (401, 403)
     )
 
 
@@ -329,7 +519,7 @@ def _refresh_token_core(auth, uid="", enterprise_id="", device_token=""):
     )
     url = CHAT_BASE + "/v2/plugin/auth/token/refresh"
     try:
-        status, body = _request(url, "POST", headers)
+        status, resp_headers, body = _request_ex(url, "POST", headers)
     except TencentError as e:
         return False, "刷新异常：%s" % e, {"failure": "network"}
 
@@ -339,13 +529,38 @@ def _refresh_token_core(auth, uid="", enterprise_id="", device_token=""):
         if isinstance(msg, str):
             detail = msg.strip()[:200]
 
+    signal = classify_auth_signal(status, body, resp_headers)
+    biz_codes = _business_codes(body)
+    challenge = bool(_header_get(resp_headers, "www-authenticate"))
+
+    # 429 / 业务码 429、6020 限流：即使外层 HTTP 是 400/401 也不能当会话失效。
+    if signal not in ("token_revoked", "session_dead") and (
+            status == 429 or (status in (200, 400, 401, 403)
+                              and biz_codes & {429, 6020}
+                              and not (signal == "auth_rejected" and challenge))):
+        wait = _retry_after_seconds(resp_headers, body)
+        return False, "令牌刷新接口限流（约 %d 秒后可重试）" % wait, {
+            "failure": "rate_limited", "status": status, "retry_after": wait,
+            "code": (sorted(biz_codes & {429, 6020}) or [429])[0],
+            "detail": detail}
+
+    if signal == "auth_gateway_unavailable":
+        return False, "上游认证网关暂时不可用（HTTP %s），请稍后重试" % status, {
+            "failure": "server", "status": status, "auth_signal": signal,
+            "detail": detail}
+    if signal == "account_restricted":
+        return False, "账号访问受限（安全策略/风控），请在官方客户端核实", {
+            "failure": "restricted", "status": status, "code": 11140,
+            "auth_signal": signal, "detail": detail}
+
     if status >= 400:
-        if status == 429:
-            return False, "令牌刷新接口限流（HTTP 429），稍后重试", {
-                "failure": "rate_limited", "status": status, "detail": detail}
-        if status in (401, 403):
-            return False, "刷新失败（HTTP %s），需要重新登录" % status, {
-                "failure": "rejected", "status": status, "detail": detail}
+        if status in (401, 403) or signal in ("token_revoked", "session_dead", "auth_rejected"):
+            reason = "登录会话已被服务端撤销" if signal == "token_revoked" else (
+                "登录会话已失效（refresh token 被拒）")
+            return False, "刷新失败：%s（HTTP %s）%s，需要重新登录" % (
+                reason, status, "：%s" % detail if detail else ""), {
+                "failure": "rejected", "status": status,
+                "auth_signal": signal or "auth_rejected", "detail": detail}
         if status >= 500:
             return False, "令牌刷新接口异常（HTTP %s），稍后重试" % status, {
                 "failure": "server", "status": status, "detail": detail}
@@ -354,10 +569,14 @@ def _refresh_token_core(auth, uid="", enterprise_id="", device_token=""):
 
     code, data = _envelope(status, body)
     if code != 0:
-        failure = "rejected" if code in (401, 403, SESSION_DEAD_CODE) else "http"
+        if signal in ("token_revoked", "session_dead") or code in (401, 403, SESSION_DEAD_CODE):
+            failure = "rejected"
+        else:
+            failure = "http"
         return False, "刷新失败（code=%s）%s，需要重新登录" % (
             code, "：%s" % detail if detail else ""), {
-            "failure": failure, "code": code, "detail": detail}
+            "failure": failure, "code": code, "auth_signal": signal,
+            "detail": detail}
     if not isinstance(data, dict):
         return False, "刷新响应格式异常", {"failure": "invalid_response"}
 
@@ -686,7 +905,7 @@ def _status_tag(status, code):
     return " / ".join(parts)
 
 
-def _credit_error(status, code, body):
+def _credit_error(status, code, body, headers=None):
     detail = ""
     if isinstance(body, dict):
         msg = body.get("msg") or body.get("message") or body.get("error")
@@ -694,7 +913,52 @@ def _credit_error(status, code, body):
             detail = msg.strip()[:160]
     tag = _status_tag(status, code)
     suffix = "：%s" % detail if detail else ""
-    if status == 401 or code == 401:
+    signal = classify_auth_signal(status, body, headers)
+    biz_codes = _business_codes(body)
+    challenge = bool(_header_get(headers, "www-authenticate"))
+
+    # 限流优先：外层 401 但业务码为 429/6020 且没有 Bearer 挑战头时是限流而非掉线。
+    if signal not in ("token_revoked", "session_dead") and (
+            status == 429 or code == 429
+            or (status in (200, 400, 401) and biz_codes & {429, 6020}
+                and not challenge and signal in ("", "auth_rejected"))):
+        return _credit_fail(
+            "请求过于频繁（%s%s），请稍后重试" % (tag or "HTTP 429", suffix),
+            expired=False, error_kind="rate_limit", http_status=status,
+            code=code or 429, detail=detail)
+
+    if signal == "auth_gateway_unavailable":
+        out = _credit_fail(
+            "上游认证网关暂时不可用（HTTP %s），请稍后重试" % (status or 401),
+            expired=False, error_kind="gateway", http_status=status,
+            code=code, auth_suspect=False, detail=detail)
+        out["auth_signal"] = signal
+        return out
+    if signal == "account_restricted":
+        out = _credit_fail(
+            "账号访问受限（安全策略/风控），请在官方客户端核实账号状态",
+            expired=False, error_kind="permission", http_status=status,
+            code=code or 11140, auth_suspect=False, detail=detail)
+        out["auth_signal"] = signal
+        return out
+    if signal in ("token_revoked", "session_dead"):
+        # 会话已被吊销 / RT 链已死（12153）：续期也救不回来，直接提示重登、不触发重放。
+        msg = ("登录会话已被服务端撤销，请重新扫码登录" if signal == "token_revoked"
+               else "登录会话已失效（refresh token 已被拒绝），请重新扫码登录")
+        out = _credit_fail(
+            "%s（%s%s）" % (msg, tag or "HTTP 401", suffix),
+            expired=True, error_kind="auth", http_status=status,
+            code=code, auth_suspect=False, detail=detail)
+        out["auth_signal"] = signal
+        return out
+    if signal == "token_expired":
+        out = _credit_fail(
+            "访问令牌已过期（%s%s）" % (tag or "HTTP 401", suffix),
+            expired=True, error_kind="auth", http_status=status, code=code,
+            auth_suspect=True, detail=detail)
+        out["auth_signal"] = signal
+        return out
+    if status == 401 or code == 401 or signal == "auth_rejected":
         return _credit_fail(
             "登录状态已失效，请重新登录（%s%s）" % (tag or "HTTP 401", suffix),
             expired=True, error_kind="auth", http_status=status, code=code,
@@ -705,11 +969,6 @@ def _credit_error(status, code, body):
                 tag or "HTTP 403", suffix),
             expired=False, error_kind="permission", http_status=status,
             code=code, auth_suspect=False, detail=detail)
-    if status == 429 or code == 429:
-        return _credit_fail(
-            "请求过于频繁（%s%s），请稍后重试" % (tag or "HTTP 429", suffix),
-            expired=False, error_kind="rate_limit", http_status=status,
-            code=code, detail=detail)
     if isinstance(status, int) and status >= 500:
         return _credit_fail(
             "积分服务异常（%s%s）" % (tag or "HTTP %s" % status, suffix),
@@ -729,16 +988,18 @@ def _fetch_credit_summary(base, headers, timeout):
     """
     status = 0
     body = {}
+    resp_headers = {}
     for path in ("/billing/meter/get-user-resource-summary",
                  "/v2/billing/meter/get-user-resource-summary"):
-        status, body = _request(
+        status, resp_headers, body = _request_ex(
             base + path, "POST", headers=headers, payload={}, timeout=timeout)
         if status != 404:
             break
 
     code, data = _envelope(status, body)
-    if status in (401, 403) or code in (401, 403):
-        return _credit_error(status, code, body)
+    signal = classify_auth_signal(status, body, resp_headers)
+    if signal or status in (401, 403) or code in (401, 403):
+        return _credit_error(status, code, body, resp_headers)
     if status == 404 or not (200 <= status < 300) or code != 0:
         return None
     if not isinstance(data, dict):
@@ -776,9 +1037,10 @@ def _fetch_personal_credits(base, paths, headers, timeout):
 
     status = 0
     body = {}
+    resp_headers = {}
     try:
         for path in paths:
-            status, body = _request(
+            status, resp_headers, body = _request_ex(
                 base + path, "POST", headers=headers,
                 payload=_credit_body(), timeout=timeout)
             if status != 404:
@@ -789,10 +1051,12 @@ def _fetch_personal_credits(base, paths, headers, timeout):
         raise
 
     code, data = _envelope(status, body)
-    if status in (401, 403) or code in (401, 403):
+    signal = classify_auth_signal(status, body, resp_headers)
+    if signal or status in (401, 403) or code in (401, 403):
+        # 汇总接口已成功而明细接口报认证错时，不把真实余额抹掉，也不误触重登。
         if summary is not None:
             return summary
-        return _credit_error(status, code, body)
+        return _credit_error(status, code, body, resp_headers)
     detail_ok = (200 <= status < 300) and code == 0
     accounts = _extract_accounts(data) if detail_ok else None
     expiry = {"expiring_at": 0, "expiring_credits": 0, "expiry_known": False}
@@ -816,11 +1080,11 @@ def _fetch_personal_credits(base, paths, headers, timeout):
 
 def _fetch_enterprise_credits(base, headers, timeout):
     url = base + "/v2/billing/meter/get-enterprise-user-usage"
-    status, body = _request(
+    status, resp_headers, body = _request_ex(
         url, "POST", headers=headers, payload={}, timeout=timeout)
     code, data = _envelope(status, body)
-    if status in (401, 403) or code in (401, 403):
-        return _credit_error(status, code, body)
+    if classify_auth_signal(status, body, resp_headers) or status in (401, 403) or code in (401, 403):
+        return _credit_error(status, code, body, resp_headers)
     if not (200 <= status < 300) or code != 0:
         return _credit_error(status, code, body)
     if not isinstance(data, dict):
@@ -871,6 +1135,8 @@ def fetch_credits(session, timeout=CREDIT_TIMEOUT):
         device_token=str(session.get("device_token") or ""),
         realm=realm,
     )
+    if auth.get("domain"):
+        headers["X-Domain"] = str(auth["domain"])
     try:
         if str(account.get("enterpriseId") or "").strip():
             return _fetch_enterprise_credits(base, headers, timeout)
@@ -886,3 +1152,139 @@ def fetch_credits(session, timeout=CREDIT_TIMEOUT):
     except Exception as e:  # noqa: BLE001
         return _credit_fail("查询异常（%s: %s）" % (type(e).__name__, e),
                             error_kind="unknown")
+
+
+# ── 免费模型额度与重置时间（官方 /v2/chat/rate-limit/progress 口径） ──
+
+DEFAULT_FREE_QUOTA_MODELS = ("hy4.1-flash",)
+FREE_QUOTA_PROGRESS_PATH = "/v2/chat/rate-limit/progress"
+FREE_QUOTA_CN_HOSTS = ("https://www.workbuddy.cn", CHAT_BASE)
+
+
+def _free_quota_item(raw, now):
+    if not isinstance(raw, dict):
+        return None
+    model = str(raw.get("model") or "").strip()
+    if not model:
+        return None
+    try:
+        pct = float(raw.get("percent"))
+    except (TypeError, ValueError):
+        return None
+    pct = min(100.0, max(0.0, pct))
+    try:
+        raw_reset = raw.get("reset_at")
+        if raw_reset in (None, ""):
+            raw_reset = raw.get("resetAt")
+        reset_at = int(float(raw_reset or 0))
+    except (TypeError, ValueError):
+        reset_at = 0
+    if reset_at > 10 ** 12:
+        reset_at //= 1000
+
+    shared = raw.get("shared_models")
+    if shared is None:
+        shared = raw.get("sharedModels")
+    shared_models = [str(x) for x in shared
+                     if isinstance(x, str) and x] if isinstance(shared, list) else []
+
+    status_raw = str(raw.get("status") or "").strip().lower()
+    exhausted_flag = pct >= 100 or status_raw == "exhausted"
+    # 官方 resolveFreeQuotaView 口径：percent>=100 为用尽，reset_at 为恢复可用时间；
+    # 已过 reset_at 视为新一轮满额可用；未用过（percent=0）时 reset_at=0 表示未开始计时。
+    if exhausted_flag and (not reset_at or now < reset_at):
+        status_kind = "exhausted"
+        percent_used = 100
+        percent_remain = 0
+    elif (not exhausted_flag and pct <= 0) or (reset_at and now >= reset_at):
+        status_kind = "unused"
+        percent_used = 0
+        percent_remain = 100
+    else:
+        rem = max(0.0, 100.0 - pct)
+        percent_remain = int(rem) if rem.is_integer() else round(rem, 1)
+        percent_used = int(pct) if pct.is_integer() else round(pct, 1)
+        status_kind = "low" if percent_remain <= 20 else "normal"
+
+    return {
+        "model": model,
+        "percent_used": percent_used,
+        "percent_remain": percent_remain,
+        "reset_at": reset_at,
+        "status": status_kind,
+        "exhausted": status_kind == "exhausted",
+        "shared_models": shared_models,
+    }
+
+
+def fetch_model_quotas(session, timeout=CREDIT_TIMEOUT, models=None):
+    """查询账号 hy4.1-flash 额度的已用百分比与重置时间（不发聊天、不触发模型生成）。
+
+    返回 {ok, items, message, ...}。items 每项含 model / percent_remain /
+    percent_used / reset_at（秒级时间戳，0 表示未开始计时）/ status
+    （unused / normal / low / exhausted）。前端只展示 status == exhausted 的项。
+    """
+    session = session if isinstance(session, dict) else {}
+    account = session.get("account") if isinstance(session.get("account"), dict) else {}
+    auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
+    token = str(auth.get("accessToken") or "").strip()
+    uid = str(account.get("uid") or "").strip()
+    if not token or not uid:
+        return {"ok": False, "items": [], "message": "账号缺少 uid 或 accessToken",
+                "error_kind": "local"}
+
+    realm = _realm_of(session)
+    if realm == "global":
+        return {"ok": True, "items": [], "message": "国际版无国内免费模型额度池"}
+
+    model_list = [str(m).strip() for m in (models or DEFAULT_FREE_QUOTA_MODELS)
+                  if str(m or "").strip()]
+    if not model_list:
+        return {"ok": True, "items": [], "message": "无查询模型"}
+
+    headers = _headers(
+        token=token, uid=uid,
+        enterprise_id=str(account.get("enterpriseId") or ""),
+        device_token=str(session.get("device_token") or ""),
+        realm=realm,
+    )
+    domain = str(auth.get("domain") or "").strip()
+    if domain:
+        headers["X-Domain"] = domain
+
+    payload = {"models": model_list}
+    last_net_err = None
+    for base in FREE_QUOTA_CN_HOSTS:
+        try:
+            status, resp_headers, body = _request_ex(
+                base + FREE_QUOTA_PROGRESS_PATH, "POST",
+                headers=headers, payload=payload, timeout=timeout)
+        except TencentError as e:
+            last_net_err = str(e)
+            continue
+
+        code, data = _envelope(status, body)
+        signal = classify_auth_signal(status, body, resp_headers)
+        biz_codes = _business_codes(body)
+        if (status == 404 and not signal) or (
+                status >= 500 and base != FREE_QUOTA_CN_HOSTS[-1]):
+            continue
+        if signal or status in (401, 403) or code in (401, 403) or biz_codes & {429, 6020}:
+            return _credit_error(status, code, body, resp_headers)
+        if not (200 <= status < 300) or code != 0 or not isinstance(data, dict):
+            return {"ok": False, "items": [], "message": "免费额度查询失败（HTTP %s / code %s）" % (status, code),
+                    "http_status": status, "code": code or 0, "error_kind": "http"}
+        raw_items = data.get("models")
+        now = time.time()
+        items = []
+        if isinstance(raw_items, list):
+            for raw_item in raw_items:
+                item = _free_quota_item(raw_item, now)
+                if item is not None:
+                    items.append(item)
+        return {"ok": True, "items": items, "message": "查询成功",
+                "http_status": status, "code": 0, "error_kind": ""}
+
+    return {"ok": False, "items": [],
+            "message": last_net_err or "免费额度查询网络不可达",
+            "error_kind": "network"}

@@ -280,6 +280,10 @@ select {
   color: var(--text-3);
 }
 
+.account-quota {
+  font-variant-numeric: tabular-nums;
+}
+
 .account-credit {
   flex-shrink: 0;
   min-width: 84px;
