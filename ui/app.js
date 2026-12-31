@@ -35,6 +35,11 @@
       busy: false,
       pending: null
     },
+    backup: {
+      mode: '',
+      busy: false,
+      returnFocus: null
+    },
     terminal: {
       lines: [],
       autoScroll: true,
@@ -384,8 +389,13 @@
     }
     var now = Date.now() / 1000;
     var out = [];
+    var seen = {};
     result.model_quotas.forEach(function (q) {
-      if (!q || q.model !== 'hy4.1-flash' || q.status !== 'exhausted') {
+      if (!q || q.status !== 'exhausted') {
+        return;
+      }
+      var model = String(q.model || '').trim();
+      if (!model || seen[model]) {
         return;
       }
       var at = Number(q.reset_at || 0);
@@ -393,18 +403,34 @@
       if (at && leftEx <= 0) {
         return;
       }
-      var text = 'hy4.1-flash 额度已用完';
+      seen[model] = true;
+      var text = model + ' 额度已用完';
       if (at) {
         text += '，' + formatShortTime(at) + ' 恢复' +
           (leftEx > 0 ? '（剩 ' + formatQuotaDuration(leftEx) + '）' : '');
       }
-      var title = 'hy4.1-flash 模型额度已用完';
+      var title = model + ' 模型额度已用完';
       if (at) {
         title += '\n恢复时间：' + formatTime(at);
       }
       out.push({text: text, level: 'urgent', title: title});
     });
     return out;
+  }
+
+  function quotaErrorNote(account) {
+    var result = state.credits[account.file];
+    if (!result || result.ok) {
+      return null;
+    }
+    if (result.model_quota_ok !== false) {
+      return null;
+    }
+    if (result.model_quota_error_kind !== 'rate_limit') {
+      return null;
+    }
+    var msg = result.model_quota_message || '模型额度查询受限，请稍后重试';
+    return {text: msg, level: 'muted', title: msg};
   }
 
   function expiryState(account) {
@@ -588,6 +614,9 @@
       if (account.skip_tasks) {
         parts.push('已跳过');
       }
+      if (account.multi_device) {
+        parts.push('多设备');
+      }
       var sub = document.createElement('div');
       sub.className = 'account-sub';
       sub.textContent = parts.join(' · ');
@@ -606,17 +635,30 @@
       creditValue.textContent = view.value;
       credit.appendChild(creditValue);
 
+      var flag = document.createElement('button');
+      flag.type = 'button';
+      flag.className = 'ghost tiny';
+      flag.textContent = account.multi_device ? '取消多设备' : '多设备';
+      flag.title = account.multi_device ?
+        '已标记为多设备账号：脚本只同步本机令牌、不主动续期；点击取消标记' :
+        '标记为多设备账号：脚本只同步本机令牌、不主动续期，避免与其他设备互相顶掉登录';
+      flag.disabled = state.running || state.local.busy || state.backup.busy;
+      flag.addEventListener('click', function () {
+        toggleMultiDevice(account);
+      });
+
       var remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'ghost tiny';
       remove.textContent = '移除';
-      remove.disabled = state.running || state.local.busy;
+      remove.disabled = state.running || state.local.busy || state.backup.busy;
       remove.addEventListener('click', function () {
         handleRemove(account, remove);
       });
 
       main.appendChild(info);
       main.appendChild(credit);
+      main.appendChild(flag);
       main.appendChild(remove);
       row.appendChild(main);
 
@@ -628,6 +670,15 @@
         qEl.title = qv.title;
         row.appendChild(qEl);
       });
+
+      var quotaNote = quotaErrorNote(account);
+      if (quotaNote) {
+        var quotaNoteEl = document.createElement('div');
+        quotaNoteEl.className = 'account-details ' + quotaNote.level;
+        quotaNoteEl.textContent = quotaNote.text;
+        quotaNoteEl.title = quotaNote.title;
+        row.appendChild(quotaNoteEl);
+      }
 
       var expiry = expiryState(account);
       if (expiry) {
@@ -755,7 +806,7 @@
     var cb = shared.codebuddy_conversations || 0;
     var mem = shared.memory_lines || 0;
     box.textContent = '对话 ' + wb + '/' + cb + ' · 记忆 ' + mem + ' 行';
-    box.title = '已共享：WorkBuddy 对话 ' + wb + ' 条、CodeBuddy 对话 ' +
+    box.title = '已共享：WorkBuddy 对话 ' + wb + ' 条、WorkBuddy Code 对话 ' +
       cb + ' 条、记忆 ' + mem + ' 行';
     box.hidden = false;
     syncLocalMeta();
@@ -856,6 +907,18 @@
         });
 
         tools.appendChild(importButton);
+        if (target.id === 'codebuddy-desktop') {
+          var repairButton = document.createElement('button');
+          repairButton.type = 'button';
+          repairButton.className = 'local-tool';
+          repairButton.textContent = '修复会话';
+          repairButton.title = '把 WorkBuddy Code 历史会话归属改回当前实际登录账号';
+          repairButton.disabled = state.local.busy || !target.uid;
+          repairButton.addEventListener('click', function () {
+            repairLocalConversations(target);
+          });
+          tools.appendChild(repairButton);
+        }
         tools.appendChild(restoreButton);
         head.appendChild(tools);
       }
@@ -1017,8 +1080,8 @@
     var message;
     var actionLabel;
     if (target.product === 'codebuddy') {
-      actionLabel = '切换 CodeBuddy CLI / 桌面端';
-      message = 'CodeBuddy CLI 与桌面端将一起切换为「' + label +
+      actionLabel = '切换 WorkBuddy Code（CLI / 桌面端）';
+      message = 'WorkBuddy Code 的 CLI 与桌面端将一起切换为「' + label +
         '」，并先备份当前登录与数据。';
     } else {
       actionLabel = '切换 ' + target.name;
@@ -1042,12 +1105,112 @@
       });
   }
 
+  function repairLocalConversations(target) {
+    askLocal('把 WorkBuddy Code 历史会话的归属改回当前实际登录账号？只改本地归属，不删除会话。',
+      function () {
+        runLocalAction('/api/local/repair-conversations', {},
+          '修复 ' + target.name + ' 会话归属');
+      });
+  }
+
   function restoreLocal(target) {
     askLocal('回滚「' + target.name + '」到上次备份？登录、会话与记忆会一起还原。',
       function () {
         runLocalAction('/api/local/restore', {target: target.id},
           '回滚 ' + target.name);
       });
+  }
+
+  function toggleMultiDevice(account) {
+    if (state.running || state.local.busy || state.backup.busy) {
+      return;
+    }
+    var next = !account.multi_device;
+    api('/api/accounts/flag', {
+      method: 'POST',
+      body: {file: account.file, key: 'multi_device', value: next}
+    }).then(function () {
+      log('ok', (next ? '已标记为多设备账号：' : '已取消多设备标记：') +
+        accountName(account));
+      return loadAccounts();
+    }).catch(function (e) {
+      log('error', '设置多设备标记失败：' + e.message);
+    });
+  }
+
+  function openBackup(mode) {
+    if (state.running || state.local.busy || state.backup.busy) {
+      return;
+    }
+    state.backup.mode = mode;
+    state.backup.returnFocus = document.activeElement;
+    el('backup-title').textContent = mode === 'export' ? '导出账号' : '导入账号';
+    el('backup-subtitle').textContent = mode === 'export' ?
+      '把全部账号加密导出为一个备份文件，可在另一台电脑导入。' :
+      '选择之前导出的备份文件，输入当时设置的密码导入账号（同账号会覆盖）。';
+    el('backup-path-row').hidden = mode === 'export';
+    el('backup-hint').textContent = mode === 'export' ?
+      '导出文件保存在账号目录旁的 backups 文件夹；密码不会保存，忘记无法恢复。' :
+      '请填写备份文件的完整路径（例如账号目录旁 backups 文件夹里的 .wbk 文件）。';
+    el('backup-password').value = '';
+    el('backup-path').value = '';
+    el('btn-backup-ok').textContent = mode === 'export' ? '导出' : '导入';
+    el('btn-backup-ok').disabled = false;
+    show(el('backup-overlay'));
+    (mode === 'export' ? el('backup-password') : el('backup-path')).focus();
+  }
+
+  function closeBackup() {
+    hide(el('backup-overlay'));
+    restoreFocus(state.backup.returnFocus);
+    state.backup.returnFocus = null;
+    state.backup.mode = '';
+  }
+
+  function submitBackup() {
+    if (state.backup.busy) {
+      return;
+    }
+    var mode = state.backup.mode;
+    var password = el('backup-password').value;
+    var path = el('backup-path').value.trim();
+    if (!password || password.length < 4) {
+      log('warn', '备份密码至少需要 4 个字符');
+      el('backup-password').focus();
+      return;
+    }
+    if (mode === 'import' && !path) {
+      log('warn', '请填写备份文件路径');
+      el('backup-path').focus();
+      return;
+    }
+    state.backup.busy = true;
+    el('btn-backup-ok').disabled = true;
+    syncMainControls();
+    var request = mode === 'export' ?
+      api('/api/accounts/export', {method: 'POST', body: {password: password}}) :
+      api('/api/accounts/import', {
+        method: 'POST', body: {password: password, path: path}
+      });
+    request.then(function (res) {
+      state.backup.busy = false;
+      el('btn-backup-ok').disabled = false;
+      syncMainControls();
+      if (mode === 'export') {
+        log('ok', '已导出 ' + res.count + ' 个账号：' + res.path);
+      } else {
+        log('ok', '已导入账号：新增 ' + res.added + ' 个，更新 ' + res.updated +
+          ' 个' + (res.skipped ? '，跳过无效 ' + res.skipped + ' 个' : ''));
+        state.credits = {};
+        loadAccounts(true);
+      }
+      closeBackup();
+    }, function (e) {
+      state.backup.busy = false;
+      el('btn-backup-ok').disabled = false;
+      syncMainControls();
+      log('error', (mode === 'export' ? '导出账号失败：' : '导入账号失败：') + e.message);
+    });
   }
 
   function handleRemove(account, button) {
@@ -1077,10 +1240,12 @@
   }
 
   function syncMainControls() {
-    var locked = state.running || state.local.busy;
+    var locked = state.running || state.local.busy || state.backup.busy;
     el('btn-local').disabled = locked;
     el('btn-add').disabled = locked;
     el('btn-run').disabled = locked;
+    el('btn-export').disabled = locked;
+    el('btn-import').disabled = locked;
     el('mode').disabled = locked;
     el('btn-run').textContent = state.running ? '正在执行' :
       (state.hasRun ? '再次运行' : '开始签到');
@@ -1409,6 +1574,31 @@
 
   el('btn-local').addEventListener('click', openLocal);
   el('btn-local-close').addEventListener('click', closeLocal);
+  el('btn-export').addEventListener('click', function () {
+    openBackup('export');
+  });
+  el('btn-import').addEventListener('click', function () {
+    openBackup('import');
+  });
+  el('btn-backup-cancel').addEventListener('click', closeBackup);
+  el('btn-backup-ok').addEventListener('click', submitBackup);
+  el('backup-overlay').addEventListener('click', function (event) {
+    if (event.target === el('backup-overlay') && !state.backup.busy) {
+      closeBackup();
+    }
+  });
+  el('backup-password').addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      submitBackup();
+    }
+  });
+  el('backup-path').addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      el('backup-password').focus();
+    }
+  });
 
   el('btn-confirm-ok').addEventListener('click', function () {
     var action = state.local.pending;
@@ -1463,6 +1653,13 @@
     if (!el('local-overlay').hidden) {
       event.preventDefault();
       closeLocal();
+      return;
+    }
+    if (!el('backup-overlay').hidden) {
+      event.preventDefault();
+      if (!state.backup.busy) {
+        closeBackup();
+      }
       return;
     }
     if (!el('login-overlay').hidden) {

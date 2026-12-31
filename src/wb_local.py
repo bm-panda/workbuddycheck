@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -33,6 +34,8 @@ except ImportError:  # pragma: no cover - 非 Windows 平台
 
 import signin
 import wb_accounts
+import wb_atomic
+import wb_ide_auth
 import wb_shared
 import wb_tencent
 
@@ -56,18 +59,22 @@ TARGETS = (
         "file": "Tencent-Cloud.coding-copilot.info",
         "product": "codebuddy",
         "domain": "www.codebuddy.cn",
-        "processes": (),
+        # 检测独立 CLI 进程（codebuddy.exe / codebuddy-wb），用于判断是否由客户端
+        # 负责续期以及切号后提示重开；restartable=False 不主动杀终端进程。
+        "processes": ("codebuddy.exe",),
         "restartable": False,
     },
     {
         "id": "codebuddy-desktop",
-        "name": "CodeBuddy 桌面端",
+        "name": "WorkBuddy Code 桌面端",
         "file": "Tencent-Cloud.genie-ide-cn@codebuddycn.info",
         "product": "codebuddy",
         "domain": "www.codebuddy.cn",
         "processes": ("CodeBuddy CN.exe",),
         "restartable": True,
         "session_format": "genie-ide",
+        # 新版 IDE 在主进程原生会话（state.vscdb 加密值）里保存登录，切换时必须一并改写
+        "native_store": True,
     },
 )
 
@@ -117,6 +124,11 @@ def target_path(target):
             and os.path.exists(candidates[0] + ".migrated")
             and os.path.isdir(os.path.dirname(candidates[0]))):
         return candidates[0]
+    # CodeBuddy CLI / 桌面端固定读写 CodeBuddyExtension 下主路径（已由客户端
+    # getAuthSavePath 确认），不再按 mtime 在历史残留候选里挑选，避免写错文件。
+    if target["id"] != "workbuddy-desktop":
+        if os.path.isfile(candidates[0]) or os.path.isdir(os.path.dirname(candidates[0])):
+            return candidates[0]
     existing = [path for path in candidates if os.path.isfile(path)]
     if existing:
         return max(existing,
@@ -133,6 +145,7 @@ def write_paths(target):
     WorkBuddy 5.13.1+ 迁移到 ~/.workbuddy/auth，但迁移标记只代表客户端迁移过，
     旧路径残留或脚本兜底读取仍可能碰到老路径；与 workbuddy-manager 一致两处都写，
     保证读哪一处都是刚切换的账号。读取当前状态仍用 target_path。
+    CodeBuddy 客户端主路径之外若还残留历史旧文件，也一并覆盖，避免被旧副本干扰。
     """
     if target["id"] == "workbuddy-desktop":
         candidates = _candidate_paths(target)
@@ -141,7 +154,12 @@ def write_paths(target):
         if os.path.isdir(os.path.dirname(legacy)) or os.path.isfile(legacy):
             out.append(legacy)
         return out
-    return [target_path(target)]
+    primary = target_path(target)
+    out = [primary]
+    for alt in _candidate_paths(target):
+        if alt not in out and os.path.isfile(alt):
+            out.append(alt)
+    return out
 
 
 # 从旧 .info 继承 account 字段时必须剔除的敏感/易串号字段
@@ -208,6 +226,52 @@ def _read_json(path):
         return json.load(fh)
 
 
+def _native_member(members):
+    for member in members or ():
+        if member.get("native_store"):
+            return member
+    return None
+
+
+def _native_active(member):
+    return bool(member and member.get("native_store") and wb_ide_auth.is_available())
+
+
+def _native_payload(session):
+    """WorkBuddy Code 原生会话明文格式：与客户端自己写入的 {account, auth, accounts} 一致。"""
+    account = session.get("account") if isinstance(session.get("account"), dict) else {}
+    auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
+
+    def clean_acct(item):
+        if not isinstance(item, dict):
+            return item
+        return {k: v for k, v in item.items() if k not in ("id", "label")}
+
+    accounts = session.get("accounts") if isinstance(session.get("accounts"), list) else [account]
+    return {
+        "account": clean_acct(account),
+        "auth": dict(auth),
+        "accounts": [clean_acct(item) for item in accounts],
+    }
+
+
+def _native_session_source():
+    """读取 WorkBuddy Code 原生会话作为登录源，返回 (raw, mtime, error)。"""
+    if not wb_ide_auth.is_available():
+        return None, 0.0, ""
+    try:
+        session, _raw_text = wb_ide_auth.read_native_session_with_raw()
+    except wb_ide_auth.IdeAuthError as e:
+        return None, 0.0, "WorkBuddy Code 原生会话读取失败（%s）" % e
+    if not session:
+        return None, 0.0, ""
+    try:
+        mtime = os.path.getmtime(wb_ide_auth.state_db_path())
+    except OSError:
+        mtime = 0.0
+    return session, mtime, ""
+
+
 def _atomic_write_bytes(path, data):
     directory = os.path.dirname(path) or "."
     if os.path.exists(directory) and not os.path.isdir(directory):
@@ -228,7 +292,7 @@ def _atomic_write_bytes(path, data):
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        wb_atomic.replace_with_retry(tmp_name, path)
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -251,6 +315,7 @@ def _retire_logout_marker(path):
 
     客户端真正的判据是 path + ".logged-out"（内容是 logout token），
     path + ".logout-origin.json" 只是来源诊断，两处都要清。
+    删除 .logged-out 失败时必须显式报错，否则界面显示切换成功但客户端仍忽略登录文件。
     """
     for suffix in (".logged-out", ".logout-origin.json"):
         marker = path + suffix
@@ -258,13 +323,26 @@ def _retire_logout_marker(path):
             continue
         retired = "%s.retired.%d.%s" % (marker, os.getpid(), uuid.uuid4().hex)
         try:
-            os.replace(marker, retired)
-        except OSError:
+            wb_atomic.replace_with_retry(marker, retired)
+        except OSError as e:
+            if suffix == ".logged-out":
+                raise LocalError(
+                    "无法清理登录退出标记 %s（%s），客户端可能仍忽略新的登录文件"
+                    % (os.path.basename(marker), e)) from e
             continue
         try:
             os.unlink(retired)
         except OSError:
             pass
+
+
+def _touch_auth_file(path):
+    """写完后 touch 固定文件名，确保客户端 watcher 收到 canonical 文件变更事件。"""
+    try:
+        now = time.time()
+        os.utime(path, (now, now + 1))
+    except OSError:
+        pass
 
 
 def _run_hidden(args, timeout=10):
@@ -280,19 +358,79 @@ def _run_hidden(args, timeout=10):
     return subprocess.run(args, **kwargs)
 
 
+_PROC_CACHE_TTL = 0.6
+_proc_cache = {}
+_proc_lock = threading.Lock()
+
+
+def _clear_process_cache():
+    with _proc_lock:
+        _proc_cache.clear()
+
+
+def _tasklist_processes():
+    """一次列出全部进程名（小写集合）；命令失败或输出异常返回 None。"""
+    try:
+        proc = _run_hidden(["tasklist", "/FO", "CSV", "/NH"], timeout=8)
+    except Exception:  # noqa: BLE001
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    names = set()
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith('"'):
+            continue
+        parts = line.split('"')
+        if len(parts) >= 2 and parts[1].strip():
+            names.add(parts[1].strip().lower())
+    return names or None
+
+
+def _powershell_processes(names):
+    """tasklist 不可用时的兜底：用 CIM 按进程名查询，返回小写集合或 None。"""
+    clean = [str(n) for n in names if n and "'" not in str(n)]
+    if not clean:
+        return None
+    flt = " or ".join("Name='%s'" % n for n in clean)
+    script = ("Get-CimInstance Win32_Process -Filter \"%s\" | "
+              "ForEach-Object { $_.Name }" % flt)
+    try:
+        proc = _run_hidden(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            timeout=8)
+    except Exception:  # noqa: BLE001
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    found = set()
+    for line in (proc.stdout or "").splitlines():
+        name = line.strip().lower()
+        if name:
+            found.add(name)
+    return found
+
+
 def _is_running(target):
-    names = target.get("processes") or ()
+    names = [str(n).lower() for n in (target.get("processes") or ()) if n]
     if not names or os.name != "nt":
         return False
-    for name in names:
-        try:
-            proc = _run_hidden(
-                ["tasklist", "/FI", "IMAGENAME eq " + name, "/NH"], timeout=8)
-        except Exception:
-            continue
-        if name.lower() in (proc.stdout or "").lower():
-            return True
-    return False
+    key = str(target.get("id") or id(target))
+    now = time.monotonic()
+    with _proc_lock:
+        cached = _proc_cache.get(key)
+        if cached and now - cached[0] < _PROC_CACHE_TTL:
+            return cached[1]
+        procs = _tasklist_processes()
+        if procs is None:
+            procs = _powershell_processes(names)
+        if procs is None:
+            # 两种探测都失败：沿用上次结果，避免把“查不到”误当成“没运行”
+            running = cached[1] if cached else False
+        else:
+            running = any(n in procs for n in names)
+        _proc_cache[key] = (now, running)
+        return running
 
 
 def _wait_stopped(target, timeout=8.0):
@@ -318,6 +456,8 @@ def _taskkill(target, force=False):
             done = True
         except Exception:
             continue
+    if done:
+        _clear_process_cache()
     return done
 
 
@@ -444,6 +584,7 @@ def start_target(target):
             stderr=subprocess.DEVNULL, creationflags=flags)
     except Exception as e:  # noqa: BLE001
         return False, "启动客户端失败（%s），请手动启动" % type(e).__name__
+    _clear_process_cache()
     return True, ""
 
 
@@ -495,19 +636,42 @@ def snapshot(accounts_dir=None):
             "restartable": bool(target.get("restartable")),
             "backups": len(list_backups(target["id"])),
             "last_backup": "",
+            "native_uid": "",
+            "native_nickname": "",
+            "native_error": "",
         }
+        if target.get("native_store") and wb_ide_auth.is_available():
+            try:
+                native = wb_ide_auth.read_native_session()
+            except wb_ide_auth.IdeAuthError as e:
+                item["native_error"] = str(e)
+                item["error"] = "原生登录会话无法读取（%s）" % e
+            else:
+                if native:
+                    nat_account = native.get("account") if isinstance(native.get("account"), dict) else {}
+                    item["native_uid"] = str(nat_account.get("uid") or "")
+                    nickname = nat_account.get("nickname")
+                    item["native_nickname"] = nickname if isinstance(nickname, str) else ""
         if item["exists"]:
             try:
                 raw = _read_json(path)
                 account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
                 item["uid"] = str(account.get("uid") or "")
                 item["nickname"] = _account_nickname(raw)
-                matched = _saved_by_uid(item["uid"], accounts_dir)
-                if matched:
-                    item["matched_file"] = str(matched.get("file") or "")
-                    item["matched_name"] = str(matched.get("nickname") or "")
             except Exception as e:  # noqa: BLE001
                 item["error"] = "会话文件无法解析（%s: %s）" % (type(e).__name__, e)
+        if item["native_uid"]:
+            if item["exists"] and item["uid"] and item["uid"] != item["native_uid"]:
+                item["error"] = item["error"] or (
+                    "登录文件与客户端原生会话账号不一致，客户端实际登录以原生会话为准")
+            item["exists"] = True
+            item["uid"] = item["native_uid"]
+            item["nickname"] = item["native_nickname"] or item["nickname"]
+        if item["uid"]:
+            matched = _saved_by_uid(item["uid"], accounts_dir)
+            if matched:
+                item["matched_file"] = str(matched.get("file") or "")
+                item["matched_name"] = str(matched.get("nickname") or "")
         backups = list_backups(target["id"])
         if backups:
             item["last_backup"] = backups[0]["time"]
@@ -609,6 +773,9 @@ def _create_record(family, target_id, filename, uid, nickname):
                     "backup": backup_name,
                 })
         data_meta = wb_shared.snapshot_product(family, record_dir)
+        native_meta = {}
+        if any(member.get("native_store") for member in members) and wb_ide_auth.is_available():
+            native_meta = wb_ide_auth.snapshot_native(record_dir)
         meta = {
             "id": record_id,
             "family": family,
@@ -620,6 +787,7 @@ def _create_record(family, target_id, filename, uid, nickname):
             "created_at": time.time(),
             "members": members_meta,
             "data": data_meta,
+            "native_auth": native_meta,
         }
         _atomic_write_json(os.path.join(record_dir, "meta.json"), meta)
     except Exception as e:  # noqa: BLE001
@@ -645,13 +813,15 @@ def _apply_record(record):
             backup_path = os.path.join(record["path"], str(item.get("backup") or ""))
             with open(backup_path, "rb") as fh:
                 data = fh.read()
-            _retire_logout_marker(path)
             _atomic_write_bytes(path, data)
+            _retire_logout_marker(path)
+            _touch_auth_file(path)
         elif os.path.exists(path):
             try:
                 os.unlink(path)
             except OSError:
                 pass
+    wb_ide_auth.restore_native(record["path"])
 
 
 def _stop_running_members(members, action):
@@ -668,13 +838,24 @@ def _stop_running_members(members, action):
     return stopped
 
 
+def _wait_started(target, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _is_running(target):
+            return True
+        time.sleep(0.3)
+    return _is_running(target)
+
+
 def _restart_members(stopped):
     restarted = []
     failed = []
     for member in stopped:
         ok, note = start_target(member)
-        if ok:
+        if ok and _wait_started(member):
             restarted.append(member)
+        elif ok:
+            failed.append((member, "%s 已启动但未检测到进程，请手动确认" % member["name"]))
         else:
             failed.append((member, note))
     return restarted, failed
@@ -689,6 +870,29 @@ def _decrypt_field(value):
         return signin.decrypt_field(value)
     except signin.AuthError as e:
         raise LocalError("本机登录凭据解密失败：%s" % e) from e
+
+
+def _is_envelope(value):
+    return (isinstance(value, dict) and value.get("$wbEncrypted") == 1
+            and isinstance(value.get("envelope"), str))
+
+
+def _seal_like(value, template):
+    """按原字段格式写回：原字段是加密信封则用同一密钥重封，明文保持明文。"""
+    if _is_envelope(template):
+        return signin.encrypt_field(value, template)
+    return value
+
+
+def _field_differs(current, new):
+    if isinstance(current, str):
+        return current != new
+    if _is_envelope(current):
+        try:
+            return _decrypt_field(current) != new
+        except LocalError:
+            return True
+    return True
 
 
 def _session_tokens(raw):
@@ -778,11 +982,14 @@ def _build_session(target, filename, accounts_dir):
         raise LocalError("国际版账号暂不支持切换本机客户端")
 
     now_ms = int(time.time() * 1000)
+    claims = _jwt_payload(access_token)
+    session_state = claims.get("sid") or claims.get("session_state")
     session_auth = {
         "accessToken": access_token,
         "refreshToken": refresh_token,
         "tokenType": "Bearer",
         "scope": str(auth.get("scope") or "openid profile offline_access"),
+        "sessionState": str(session_state or uuid.uuid4()),
         "domain": domain or target["domain"],
     }
     for token_value, abs_key, rel_key in (
@@ -803,12 +1010,16 @@ def _build_session(target, filename, accounts_dir):
 
     current_path = target_path(target)
     prev = {}
+    prev_raw = {}
     if os.path.isfile(current_path):
         try:
             loaded = _read_json(current_path)
-            if isinstance(loaded.get("account"), dict):
-                prev = loaded["account"]
+            if isinstance(loaded, dict):
+                prev_raw = loaded
+                if isinstance(loaded.get("account"), dict):
+                    prev = loaded["account"]
         except Exception:  # noqa: BLE001
+            prev_raw = {}
             prev = {}
 
     base_acct = {}
@@ -864,6 +1075,22 @@ def _build_session(target, filename, accounts_dir):
             "accessToken": access_token,
             "converted": True,
         })
+    # 原登录文件使用 $wbEncrypted 信封（WorkBuddy 5.6+）时保留加密格式，绝不降级明文
+    prev_auth = prev_raw.get("auth") if isinstance(prev_raw.get("auth"), dict) else {}
+    try:
+        for field, plain in (("accessToken", access_token), ("refreshToken", refresh_token)):
+            template = prev_auth.get(field)
+            if _is_envelope(template):
+                session_auth[field] = signin.encrypt_field(plain, template)
+        if target.get("session_format") == "genie-ide":
+            for field, plain in (("token", access_token), ("accessToken", access_token),
+                                 ("refreshToken", refresh_token)):
+                template = prev_raw.get(field)
+                if _is_envelope(template):
+                    session[field] = signin.encrypt_field(plain, template)
+    except signin.AuthError as e:
+        raise LocalError("无法按 %s 登录文件原有加密格式写入凭据（%s），已放弃切换"
+                         % (target["name"], e)) from e
     return session
 
 
@@ -873,7 +1100,7 @@ def _sync_current(target, accounts_dir):
     返回告警文本（同步/解密失败时）或 None；不再静默吞掉解密失败导致池里留旧 RT。
     """
     path = target_path(target)
-    if not os.path.isfile(path):
+    if not os.path.isfile(path) or os.path.exists(path + ".logged-out"):
         return None
     try:
         raw = _read_json(path)
@@ -891,25 +1118,160 @@ def _sync_current(target, accounts_dir):
     return None
 
 
+def _wait_refresh_unlocked(account_path, timeout=15.0):
+    """等待账号池刷新锁释放（另一进程正在续期时先等其落盘再切号）。"""
+    deadline = time.monotonic() + timeout
+    while wb_tencent.is_refresh_locked(account_path):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
+def _verify_switched(members, target_uid, timeout=2.0, stable_for=0.0):
+    """切换后复核：登录文件、原生会话都保持目标账号且无退出标记。
+
+    客户端重启/写入后可能延迟回写；stable_for>0 时要求连续一致该秒数才判成功
+    （客户端启动完成后仍为旧账号则判失败，由调用方回滚）。
+    """
+    target_uid = str(target_uid or "")
+    deadline = time.monotonic() + timeout
+    clean_since = None
+    while True:
+        problems = []
+        pending = False
+        now = time.monotonic()
+        for member in members:
+            for path in write_paths(member):
+                if not os.path.isfile(path):
+                    continue
+                if os.path.exists(path + ".logged-out"):
+                    problems.append("%s 登录文件出现退出标记" % member["name"])
+                    continue
+                try:
+                    raw = _read_json(path)
+                except Exception:  # noqa: BLE001
+                    if now >= deadline:
+                        problems.append("%s 登录文件无法解析" % member["name"])
+                    else:
+                        pending = True
+                    continue
+                account = raw.get("account") if isinstance(raw, dict) else None
+                account = account if isinstance(account, dict) else {}
+                uid = str(account.get("uid") or "")
+                if uid and target_uid and uid != target_uid:
+                    problems.append("%s 登录文件账号被客户端改回其他账号" % member["name"])
+            if member.get("native_store") and wb_ide_auth.is_available():
+                try:
+                    native = wb_ide_auth.read_native_session()
+                except wb_ide_auth.IdeAuthError as e:
+                    if now >= deadline:
+                        problems.append("%s 原生登录会话无法读取（%s）" % (member["name"], e))
+                    else:
+                        pending = True
+                else:
+                    nat_account = native.get("account") if isinstance(native, dict) else None
+                    nat_account = nat_account if isinstance(nat_account, dict) else {}
+                    nat_uid = str(nat_account.get("uid") or "")
+                    if nat_uid and target_uid and nat_uid != target_uid:
+                        problems.append("%s 原生登录会话仍为其他账号" % member["name"])
+        problems = sorted(set(problems))
+        if problems:
+            clean_since = None
+        elif not pending:
+            if clean_since is None:
+                clean_since = now
+            if stable_for <= 0 or (now - clean_since) >= stable_for:
+                return []
+        if now >= deadline:
+            return problems
+        time.sleep(0.25)
+
+
+def _rollback_after_verify(record, stopped, restarted):
+    """校验/投影失败：停掉已重启的客户端，按快照还原，再把原客户端拉起来。"""
+    note = ""
+    for member in restarted:
+        if not member.get("restartable"):
+            continue
+        try:
+            if _is_running(member):
+                stop_target(member)
+        except Exception:  # noqa: BLE001
+            pass
+    if record is not None:
+        try:
+            _apply_record(record)
+        except Exception as e:  # noqa: BLE001
+            note = "；自动回滚失败（%s: %s），备份保存在 %s" % (
+                type(e).__name__, e, record.get("path") or "")
+    for member in stopped:
+        if not member.get("restartable"):
+            continue
+        try:
+            if not _is_running(member):
+                start_target(member)
+        except Exception:  # noqa: BLE001
+            pass
+    return note
+
+
 def switch(target_id, filename, accounts_dir=None, restart=True):
     """把本机客户端切换到指定账号，失败时自动回滚。
 
     WorkBuddy 单独切换；CodeBuddy CLI 与 CodeBuddy 桌面端共用一份本地数据，
     切换任意一端都会同时把两端登录文件与本地会话归属切到同一账号。
+    WorkBuddy Code 桌面端（原 CodeBuddy 桌面端）的登录由主进程原生会话保存，
+    除 .info 外还会同步改写 state.vscdb 中的加密会话；校验确认生效后才投影会话归属。
     纯搬运池内凭证（不预刷新 RT），凭证正在续期或已变化时拒绝写入。
     """
     target = get_target(target_id)
     family = target.get("product") or target_id
     members = _family_members(target)
     pool_path = wb_accounts.account_path(filename, accounts_dir)
-    if wb_tencent.is_refresh_locked(pool_path):
+    if not _wait_refresh_unlocked(pool_path):
         raise LocalError("该账号正在续期或更新，请稍后再切换")
+
+    native_active = _native_active(_native_member(members))
+    if native_active:
+        ok, message = wb_ide_auth.check_encryption()
+        if not ok:
+            raise LocalError(
+                "无法写入 WorkBuddy Code 原生登录会话（%s），已放弃切换" % message)
 
     sync_notes = []
     for member in members:
         warn = _sync_current(member, accounts_dir)
         if warn:
             sync_notes.append(warn)
+
+    # 切号前先把目标账号在本机客户端里的最新令牌同步回池，避免写入过期 RT。
+    try:
+        raw_target = wb_accounts.read_account(filename, accounts_dir)
+        target_account = raw_target.get("account") if isinstance(raw_target.get("account"), dict) else {}
+        target_uid = str(target_account.get("uid") or "")
+    except Exception as e:  # noqa: BLE001
+        raise LocalError("读取账号文件失败（%s: %s）" % (type(e).__name__, e))
+    if target_uid:
+        try:
+            sync_account_from_local(target_uid, accounts_dir)
+        except Exception as e:  # noqa: BLE001
+            sync_notes.append("目标账号本机最新令牌同步回池失败：%s" % e)
+        try:
+            _pushed, reconcile_errors = reconcile_local_tokens(target_uid, accounts_dir)
+            for err in reconcile_errors[:2]:
+                sync_notes.append("目标账号令牌补写到本机客户端失败：%s" % err)
+        except Exception as e:  # noqa: BLE001
+            sync_notes.append("目标账号令牌补写到本机客户端失败：%s" % e)
+
+    member_ids = {m["id"] for m in members}
+    other_holders = [h for h in running_client_holders(target_uid)
+                     if h.get("id") not in member_ids]
+    if other_holders:
+        other_names = "、".join(sorted({str(h["name"]) for h in other_holders}))
+        sync_notes.append(
+            "该账号当前也在 %s 中登录，两端同时在线会各自续期令牌，可能导致一方失效"
+            % other_names)
 
     pool_before = wb_accounts.read_account(filename, accounts_dir)
     built = []
@@ -920,6 +1282,7 @@ def switch(target_id, filename, accounts_dir=None, restart=True):
     nickname = primary["account"].get("nickname") or uid[:8]
 
     running_members = [m for m in members if m.get("restartable") and _is_running(m)]
+    cli_running = [m for m in members if not m.get("restartable") and _is_running(m)]
     stopped = []
     if restart:
         stopped = _stop_running_members(members, "切换")
@@ -930,18 +1293,33 @@ def switch(target_id, filename, accounts_dir=None, restart=True):
                 wb_accounts.read_account(filename, accounts_dir) != pool_before):
             raise LocalError("账号凭证在切换前已变化（可能正在续期），请稍后重试")
         record = _create_record(family, target_id, filename, uid, nickname)
-        projection = wb_shared.project_account(family, uid)
         if wb_tencent.is_refresh_locked(pool_path) or (
                 wb_accounts.read_account(filename, accounts_dir) != pool_before):
             raise LocalError("账号凭证在切换过程中已变化（可能正在续期），已放弃写入")
         for member, session in built:
             for path in write_paths(member):
-                _retire_logout_marker(path)
                 _atomic_write_json(path, session)
+                _retire_logout_marker(path)
+                _touch_auth_file(path)
                 raw = _read_json(path)
                 account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
                 if str(account.get("uid") or "") != str(session["account"].get("uid") or ""):
                     raise LocalError("写入后校验失败，账号未切换成功")
+        if native_active:
+            native_session = None
+            for member, session in built:
+                if member.get("native_store"):
+                    native_session = _native_payload(session)
+                    break
+            if native_session is not None:
+                try:
+                    wb_ide_auth.write_native_session(native_session)
+                    written_native = wb_ide_auth.read_native_session() or {}
+                except wb_ide_auth.IdeAuthError as e:
+                    raise LocalError("写入 WorkBuddy Code 原生登录会话失败：%s" % e) from e
+                nat_uid = str((written_native.get("account") or {}).get("uid") or "")
+                if nat_uid != uid:
+                    raise LocalError("写入原生登录会话后校验失败，账号未切换成功")
     except Exception as e:  # noqa: BLE001
         rollback_note = ""
         if record is not None:
@@ -963,6 +1341,28 @@ def switch(target_id, filename, accounts_dir=None, restart=True):
     if restart and stopped:
         restarted, failed_restart = _restart_members(stopped)
 
+    verify_problems = []
+    if not failed_restart:
+        if restarted:
+            # 给刚启动的客户端留出加载与回写窗口，连续稳定保持目标账号才算成功
+            time.sleep(1.5)
+            verify_problems = _verify_switched(
+                members, uid, timeout=15.0, stable_for=3.0)
+        else:
+            verify_problems = _verify_switched(members, uid, timeout=2.0)
+    if verify_problems:
+        rollback_note = _rollback_after_verify(record, stopped, restarted)
+        raise LocalError("切换未生效：%s；已自动回滚到原账号%s" % (
+            "；".join(verify_problems), rollback_note))
+
+    # 校验确认客户端确实切到目标账号后，再投影会话归属，避免失败时把会话改错账号
+    try:
+        projection = wb_shared.project_account(family, uid)
+    except Exception as e:  # noqa: BLE001
+        rollback_note = _rollback_after_verify(record, stopped, restarted)
+        raise LocalError("切换后同步会话数据失败（%s: %s），已自动回滚%s" % (
+            type(e).__name__, e, rollback_note)) from e
+
     names = "、".join(member["name"] for member in members)
     message = "已切换 %s → %s" % (names, nickname)
     notes = []
@@ -970,6 +1370,9 @@ def switch(target_id, filename, accounts_dir=None, restart=True):
         notes.append("已重启 " + "、".join(m["name"] for m in restarted))
     for member, note in failed_restart:
         notes.append(note or ("%s 未能自动重启，请手动启动" % member["name"]))
+    if cli_running:
+        notes.append("%s 正在运行，已写入登录，请退出当前终端会话后重新打开生效" % (
+            "、".join(m["name"] for m in cli_running)))
     if not notes:
         if running_members:
             notes.append("已写入登录，重启客户端后生效")
@@ -988,6 +1391,8 @@ def switch(target_id, filename, accounts_dir=None, restart=True):
         "backup": record["path"] if record else "",
         "target": target["id"],
         "restart_failed": [m["name"] for m, _note in failed_restart],
+        "verified": True,
+        "verify_warnings": [],
         "sync_warnings": sync_notes,
     }
 
@@ -1002,8 +1407,9 @@ def _restore_legacy(target, backup):
         if not ok:
             raise LocalError(note + "，已放弃回滚")
     for path in write_paths(target):
-        _retire_logout_marker(path)
         _atomic_write_bytes(path, data)
+        _retire_logout_marker(path)
+        _touch_auth_file(path)
     restarted = False
     restart_note = ""
     if was_running:
@@ -1057,13 +1463,46 @@ def restore(target_id, accounts_dir=None):
             "backup": backup["path"]}
 
 
+def effective_codebuddy_uid():
+    """WorkBuddy Code 当前实际生效的登录 uid：原生会话优先，退回 .info 文件。"""
+    if wb_ide_auth.is_available():
+        try:
+            uid = wb_ide_auth.native_session_uid()
+        except wb_ide_auth.IdeAuthError as e:
+            raise LocalError("读取 WorkBuddy Code 原生登录会话失败：%s" % e) from e
+        if uid:
+            return uid
+    target = get_target("codebuddy-desktop")
+    path = target_path(target)
+    if os.path.isfile(path) and not os.path.exists(path + ".logged-out"):
+        try:
+            raw = _read_json(path)
+        except Exception:  # noqa: BLE001
+            return ""
+        account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
+        return str(account.get("uid") or "")
+    return ""
+
+
 def import_local(target_id, accounts_dir=None):
     """把本机客户端当前登录导入为可切换账号，返回 (文件名, 是否已存在)。"""
     target = get_target(target_id)
     path = target_path(target)
-    if not os.path.isfile(path):
-        raise LocalError("%s 还没有登录，无法导入" % target["name"])
-    raw = _read_json(path)
+    native_raw = None
+    if target.get("native_store") and wb_ide_auth.is_available():
+        try:
+            native_raw = wb_ide_auth.read_native_session()
+        except wb_ide_auth.IdeAuthError as e:
+            raise LocalError("读取 WorkBuddy Code 原生登录会话失败：%s" % e) from e
+    if native_raw is None:
+        if not os.path.isfile(path):
+            raise LocalError("%s 还没有登录，无法导入" % target["name"])
+        if os.path.exists(path + ".logged-out"):
+            raise LocalError("%s 已退出登录（存在登录退出标记），请先在客户端重新登录"
+                             % target["name"])
+        raw = _read_json(path)
+    else:
+        raw = native_raw
     tokens = _session_tokens(raw)
 
     refresh_auth = {
@@ -1128,8 +1567,11 @@ def sync_account_from_local(uid, accounts_dir=None):
     if not matched:
         return None
 
+    authoritative = {target_path(target) for target in TARGETS}
     best = None
+    best_authoritative = None
     errors = []
+    sources = []
     for path in _candidate_session_files():
         if not os.path.isfile(path) or os.path.exists(path + ".logged-out"):
             continue
@@ -1138,6 +1580,17 @@ def sync_account_from_local(uid, accounts_dir=None):
         except Exception as e:  # noqa: BLE001
             errors.append("读取 %s 失败（%s）" % (os.path.basename(path), type(e).__name__))
             continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0.0
+        sources.append((os.path.basename(path), raw, mtime, path in authoritative, False))
+    native_raw, native_mtime, native_err = _native_session_source()
+    if native_err:
+        errors.append(native_err)
+    if native_raw is not None:
+        sources.append(("state.vscdb", native_raw, native_mtime, True, True))
+    for name, raw, mtime, is_authoritative, is_native in sources:
         account = raw.get("account") if isinstance(raw, dict) else None
         account = account if isinstance(account, dict) else {}
         if str(account.get("uid") or "") != uid:
@@ -1145,21 +1598,24 @@ def sync_account_from_local(uid, accounts_dir=None):
         try:
             tokens = _session_tokens(raw)
         except Exception as e:  # noqa: BLE001
-            errors.append("%s 解密/解析失败（%s）" % (os.path.basename(path), e))
+            errors.append("%s 解密/解析失败（%s）" % (name, e))
             continue
         if tokens["expires_at"] <= 0:
             continue
         rt_iat_ms = _jwt_iat_ms(tokens["refresh_token"])
         at_iat_ms = _jwt_iat_ms(tokens["access_token"])
-        try:
-            mtime = os.path.getmtime(path)
-        except OSError:
-            mtime = 0.0
         rank = (tokens["expires_at"], rt_iat_ms or at_iat_ms,
-                1 if tokens["refresh_token"] else 0, mtime)
+                1 if tokens["refresh_token"] else 0, 1 if is_native else 0, mtime)
+        candidate = (rank, tokens, rt_iat_ms)
         if best is None or rank > best[0]:
-            best = (rank, tokens, rt_iat_ms)
+            best = candidate
+        if is_authoritative and (
+                best_authoritative is None or rank > best_authoritative[0]):
+            best_authoritative = candidate
 
+    if best_authoritative is not None:
+        # 主登录位（客户端实际读写的那份）优先；只有主登录位没有该账号时才参考历史副本。
+        best = best_authoritative
     if best is None:
         if errors:
             raise LocalError("；".join(errors[:2]))
@@ -1196,43 +1652,409 @@ def sync_account_from_local(uid, accounts_dir=None):
     return matched["file"]
 
 
-def running_client_holders(uid):
-    """返回正在运行且当前登录 uid 的客户端列表。
+CLIENT_RECENT_WRITE_SECONDS = 45.0
+
+
+def running_client_holders(uid, include_recent=False):
+    """返回正在运行（或最近刚写入登录文件）且当前登录 uid 的客户端列表。
 
     用于「令牌续期归属」判断：这些客户端在线时由它们负责刷新 RT，
     签到脚本只读/同步最新 token，不主动调 refresh 以免顶掉客户端会话。
+    include_recent=True 时，登录文件在 CLIENT_RECENT_WRITE_SECONDS 内被改写过的
+    客户端也视为「可能在线」（进程检测失败/漏判时的额外保护，reason=recent-write）。
     """
     uid = str(uid or "")
     holders = []
     if not uid:
         return holders
+    now = time.time()
     for target in TARGETS:
-        if not _is_running(target):
-            continue
+        running = _is_running(target)
         paths = []
         for p in [target_path(target)] + _candidate_paths(target):
             if p and p not in paths:
                 paths.append(p)
-        for path in paths:
-            if not os.path.isfile(path) or os.path.exists(path + ".logged-out"):
+        chosen = None
+        if target.get("native_store") and wb_ide_auth.is_available():
+            try:
+                native, _native_raw = wb_ide_auth.read_native_session_with_raw()
+            except wb_ide_auth.IdeAuthError:
+                native = None
+            if native:
+                nat_account = native.get("account") if isinstance(native.get("account"), dict) else {}
+                if str(nat_account.get("uid") or "") == uid:
+                    try:
+                        mtime = os.path.getmtime(wb_ide_auth.state_db_path())
+                    except OSError:
+                        mtime = 0.0
+                    chosen = (wb_ide_auth.state_db_path(), native, mtime)
+        if chosen is None:
+            for path in paths:
+                if not os.path.isfile(path) or os.path.exists(path + ".logged-out"):
+                    continue
+                try:
+                    raw = _read_json(path)
+                except Exception:  # noqa: BLE001
+                    continue
+                account = raw.get("account") if isinstance(raw, dict) else None
+                if not isinstance(account, dict) or str(account.get("uid") or "") != uid:
+                    continue
+                try:
+                    mtime = os.path.getmtime(path)
+                except OSError:
+                    mtime = 0.0
+                if chosen is None or mtime > chosen[2]:
+                    chosen = (path, raw, mtime)
+        if chosen is None:
+            continue
+        path, raw, mtime = chosen
+        recent = mtime > 0 and (now - mtime) <= CLIENT_RECENT_WRITE_SECONDS
+        if not running and not (include_recent and recent):
+            continue
+        item = {
+            "id": target["id"], "name": target["name"], "path": path,
+            "expires_at": 0, "token_ok": False, "error": "",
+            "reason": "running" if running else "recent-write",
+            "modified_at": int(mtime),
+        }
+        try:
+            tokens = _session_tokens(raw)
+            item["expires_at"] = tokens["expires_at"]
+            item["token_ok"] = tokens["expires_at"] > time.time()
+        except Exception as e:  # noqa: BLE001
+            item["error"] = str(e)
+        holders.append(item)
+    return holders
+
+
+def holders_label(holders):
+    """把持有者列表拼成可读文案，区分「正在运行」与「最近刚写入登录文件」。"""
+    labels = []
+    for holder in holders or []:
+        if not isinstance(holder, dict):
+            continue
+        name = str(holder.get("name") or holder.get("id") or "")
+        if holder.get("reason") == "recent-write":
+            name += "（最近刚写入登录文件）"
+        if name and name not in labels:
+            labels.append(name)
+    return "、".join(sorted(labels))
+
+
+def preflight_token_write(uid):
+    """刷新前检查：持有该 uid 的客户端登录文件若使用加密信封，确认能重新加密写回。
+
+    返回 (ok, message)。没有加密文件或可正常加密时 ok=True；密钥/运行时不可用时
+    ok=False，调用方应放弃本次续期，避免 refreshToken 已在服务端轮换却写不回去。
+    """
+    uid = str(uid or "")
+    if not uid:
+        return True, ""
+    if wb_ide_auth.is_available():
+        try:
+            native = wb_ide_auth.read_native_session()
+        except wb_ide_auth.IdeAuthError as e:
+            return False, "state.vscdb：%s" % e
+        if native:
+            nat_account = native.get("account") if isinstance(native.get("account"), dict) else {}
+            if str(nat_account.get("uid") or "") == uid and uid:
+                ok, message = wb_ide_auth.check_encryption()
+                if not ok:
+                    return False, "state.vscdb：%s" % message
+    checked = set()
+    for target in TARGETS:
+        for path in [target_path(target)] + _candidate_paths(target):
+            if not path or not os.path.isfile(path) or os.path.exists(path + ".logged-out"):
                 continue
             try:
                 raw = _read_json(path)
             except Exception:  # noqa: BLE001
                 continue
-            account = raw.get("account") if isinstance(raw, dict) else None
-            if not isinstance(account, dict) or str(account.get("uid") or "") != uid:
+            if not isinstance(raw, dict):
                 continue
-            item = {
-                "id": target["id"], "name": target["name"], "path": path,
-                "expires_at": 0, "token_ok": False, "error": "",
-            }
+            account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
+            if str(account.get("uid") or "") != uid:
+                continue
+            auth = raw.get("auth") if isinstance(raw.get("auth"), dict) else {}
+            templates = [auth.get("accessToken"), auth.get("refreshToken")]
+            for key in ("token", "accessToken", "refreshToken"):
+                if key in raw:
+                    templates.append(raw.get(key))
+            for template in templates:
+                if not _is_envelope(template):
+                    continue
+                encoded = template.get("envelope")
+                try:
+                    env_obj = json.loads(base64.b64decode(encoded).decode("utf-8"))
+                    dedupe = str(env_obj.get("keyId") or encoded)
+                except Exception:  # noqa: BLE001
+                    dedupe = str(encoded)
+                if dedupe in checked:
+                    continue
+                checked.add(dedupe)
+                try:
+                    signin.encrypt_field("preflight", template)
+                except Exception as e:  # noqa: BLE001
+                    return False, "%s：%s" % (os.path.basename(path), e)
+    return True, ""
+
+
+def write_tokens_to_local_sessions(uid, fields, errors=None):
+    """把刷新后的新 token 同步回当前持有该 uid 的本机客户端 .info 文件。
+
+    与 workbuddy-manager / WorkDaddy 一致：池文件刷新后若不同步客户端登录文件，
+    客户端仍持旧 refreshToken，下次打开客户端用旧 RT 刷新会被服务端判失效（401）。
+    仅在对应客户端未运行时调用（调用方已通过 running_client_holders 判断）。
+    errors 若传入 list，会追加未能写回的原因（供调用方提示/留痕）。
+    """
+    uid = str(uid or "")
+    fields = fields if isinstance(fields, dict) else {}
+    if not uid or not fields:
+        return []
+    access = str(fields.get("access_token") or "").strip()
+    refresh = str(fields.get("refresh_token") or "").strip()
+    if not access and not refresh:
+        return []
+    now_ms = int(time.time() * 1000)
+    updated = []
+    seen = set()
+
+    def note_error(path, reason):
+        if isinstance(errors, list):
+            errors.append("%s：%s" % (os.path.basename(path), reason))
+    for target in TARGETS:
+        for path in [target_path(target)] + _candidate_paths(target):
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            if not os.path.isfile(path) or os.path.exists(path + ".logged-out"):
+                continue
             try:
-                tokens = _session_tokens(raw)
-                item["expires_at"] = tokens["expires_at"]
-                item["token_ok"] = tokens["expires_at"] > time.time()
+                with open(path, "r", encoding="utf-8") as fh:
+                    original_text = fh.read()
+                raw = json.loads(original_text)
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(raw, dict):
+                continue
+            account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
+            if str(account.get("uid") or "") != uid:
+                continue
+            auth = raw.get("auth") if isinstance(raw.get("auth"), dict) else {}
+            orig_access = auth.get("accessToken")
+            orig_refresh = auth.get("refreshToken")
+            # 原字段是加密信封时必须继续加密写回（与 WorkDaddy 一致），
+            # 密钥/运行时不可用时放弃该文件，绝不降级明文。
+            try:
+                access_changed = bool(access) and _field_differs(orig_access, access)
+                refresh_changed = bool(refresh) and _field_differs(orig_refresh, refresh)
+                new_access = _seal_like(access, orig_access) if access_changed else None
+                new_refresh = _seal_like(refresh, orig_refresh) if refresh_changed else None
+                top_updates = {}
+                if "token" in raw or "accessToken" in raw:
+                    for key, plain in (("token", access), ("accessToken", access),
+                                       ("refreshToken", refresh)):
+                        if key in raw and plain and _field_differs(raw.get(key), plain):
+                            top_updates[key] = _seal_like(plain, raw.get(key))
+            except signin.AuthError as e:
+                note_error(path, "无法按原加密格式回写（%s）" % e)
+                continue
+            changed = False
+            if access_changed:
+                auth["accessToken"] = new_access
+                changed = True
+            if refresh_changed:
+                auth["refreshToken"] = new_refresh
+                changed = True
+            exp = fields.get("expires_at")
+            if exp:
+                try:
+                    exp_ms = _to_ms(exp)
+                    if exp_ms and _to_ms(auth.get("expiresAt")) != exp_ms:
+                        auth["expiresAt"] = exp_ms
+                        auth["expiresIn"] = max(0, (exp_ms - now_ms) // 1000)
+                        changed = True
+                except (TypeError, ValueError):
+                    pass
+            domain = fields.get("domain")
+            if isinstance(domain, str) and domain and auth.get("domain") != domain:
+                auth["domain"] = domain
+                changed = True
+            token_for_claims = access
+            if not token_for_claims:
+                if isinstance(orig_access, str):
+                    token_for_claims = orig_access
+                elif _is_envelope(orig_access):
+                    try:
+                        token_for_claims = _decrypt_field(orig_access)
+                    except LocalError:
+                        token_for_claims = ""
+            claims = _jwt_payload(token_for_claims)
+            sid = claims.get("sid") or claims.get("session_state")
+            if sid:
+                auth["sessionState"] = str(sid)
+            if not changed and not top_updates:
+                continue
+            auth["lastRefreshTime"] = now_ms
+            raw["auth"] = auth
+            if top_updates:
+                raw.update(top_updates)
+            try:
+                # 写前二次校验：文件在读取后被客户端改写（切号/续期）时放弃覆盖，
+                # 避免把旧账号或旧代际令牌写进客户端正在使用的登录文件。
+                with open(path, "r", encoding="utf-8") as fh:
+                    if fh.read() != original_text:
+                        note_error(path, "文件已被客户端改写，已跳过")
+                        continue
+                _atomic_write_json(path, raw)
+                _touch_auth_file(path)
+                updated.append(path)
             except Exception as e:  # noqa: BLE001
-                item["error"] = str(e)
-            holders.append(item)
-            break
-    return holders
+                note_error(path, "写入失败（%s）" % type(e).__name__)
+                continue
+    if wb_ide_auth.is_available():
+        try:
+            native, native_text = wb_ide_auth.read_native_session_with_raw()
+        except wb_ide_auth.IdeAuthError as e:
+            note_error(wb_ide_auth.state_db_path(), str(e))
+            native, native_text = None, None
+        if isinstance(native, dict):
+            nat_account = native.get("account") if isinstance(native.get("account"), dict) else {}
+            nat_auth = native.get("auth") if isinstance(native.get("auth"), dict) else None
+            if str(nat_account.get("uid") or "") == uid and isinstance(nat_auth, dict):
+                changed = False
+                try:
+                    if access and nat_auth.get("accessToken") != access:
+                        nat_auth["accessToken"] = access
+                        changed = True
+                    if refresh and nat_auth.get("refreshToken") != refresh:
+                        nat_auth["refreshToken"] = refresh
+                        changed = True
+                    exp = fields.get("expires_at")
+                    if exp:
+                        exp_ms = _to_ms(exp)
+                        if exp_ms and _to_ms(nat_auth.get("expiresAt")) != exp_ms:
+                            nat_auth["expiresAt"] = exp_ms
+                            nat_auth["expiresIn"] = max(0, (exp_ms - now_ms) // 1000)
+                            changed = True
+                except (TypeError, ValueError):
+                    pass
+                domain = fields.get("domain")
+                if isinstance(domain, str) and domain and nat_auth.get("domain") != domain:
+                    nat_auth["domain"] = domain
+                    changed = True
+                token_for_claims = access
+                if not token_for_claims:
+                    token_for_claims = nat_auth.get("accessToken")
+                    if not isinstance(token_for_claims, str):
+                        token_for_claims = ""
+                claims = _jwt_payload(token_for_claims)
+                sid = claims.get("sid") or claims.get("session_state")
+                if sid and nat_auth.get("sessionState") != str(sid):
+                    nat_auth["sessionState"] = str(sid)
+                if changed:
+                    nat_auth["lastRefreshTime"] = now_ms
+                    native["auth"] = nat_auth
+                    try:
+                        # 写前二次校验：原生会话被客户端改写时放弃覆盖
+                        if wb_ide_auth.read_raw_value() != native_text:
+                            note_error(wb_ide_auth.state_db_path(), "原生会话已被客户端改写，已跳过")
+                        else:
+                            wb_ide_auth.write_native_session(native)
+                            updated.append(wb_ide_auth.state_db_path())
+                    except wb_ide_auth.IdeAuthError as e:
+                        note_error(wb_ide_auth.state_db_path(), str(e))
+    return updated
+
+
+def _refresh_generation(refresh_token, expires_ms=0):
+    """比较 refreshToken 新旧：优先 JWT iat/exp，退回 expiresAt（秒）。"""
+    claims = _jwt_payload(refresh_token)
+    try:
+        iat = int(claims.get("iat") or 0)
+    except (TypeError, ValueError):
+        iat = 0
+    try:
+        exp = int(claims.get("exp") or 0)
+    except (TypeError, ValueError):
+        exp = 0
+    if exp <= 0 and expires_ms:
+        exp = int(expires_ms // 1000)
+    return (iat, exp)
+
+
+def reconcile_local_tokens(uid, accounts_dir=None):
+    """把账号池里更新的令牌反向补写到仍持有该 uid 的本机客户端登录文件。
+
+    典型场景：脚本续期成功但写回客户端失败（文件被占用/运行时不可用），账号池
+    已是新 RT，客户端仍持旧 RT，下次打开客户端用旧 RT 刷新会被判失效（401）。
+    每次执行前调用即可自愈；若发现客户端令牌比池更新则不覆盖，交给
+    sync_account_from_local 拉回。返回 (updated_paths, errors)。
+    """
+    uid = str(uid or "")
+    if not uid:
+        return [], []
+    matched = _saved_by_uid(uid, accounts_dir)
+    if not matched:
+        return [], []
+    try:
+        pool_raw = wb_accounts.read_account(matched["file"], accounts_dir)
+    except Exception as e:  # noqa: BLE001
+        return [], ["读取池内账号文件失败（%s）" % type(e).__name__]
+    pool_auth = pool_raw.get("auth") if isinstance(pool_raw.get("auth"), dict) else {}
+    pool_access = str(pool_auth.get("accessToken") or "").strip()
+    pool_refresh = str(pool_auth.get("refreshToken") or "").strip()
+    if not pool_access:
+        return [], []
+    pool_exp_ms = _to_ms(pool_auth.get("expiresAt"))
+    if pool_exp_ms and pool_exp_ms // 1000 <= time.time():
+        # 池内 accessToken 已过期，推过去也会立刻 401，交给正常续期流程处理
+        return [], []
+    pool_gen = _refresh_generation(pool_refresh, pool_exp_ms)
+    pool_rank = (pool_gen, pool_exp_ms)
+    for path in _candidate_session_files():
+        if not os.path.isfile(path) or os.path.exists(path + ".logged-out"):
+            continue
+        try:
+            raw = _read_json(path)
+        except Exception:  # noqa: BLE001
+            continue
+        account = raw.get("account") if isinstance(raw, dict) else None
+        account = account if isinstance(account, dict) else {}
+        if str(account.get("uid") or "") != uid:
+            continue
+        try:
+            tokens = _session_tokens(raw)
+        except Exception:  # noqa: BLE001
+            continue
+        local_refresh = tokens.get("refresh_token") or ""
+        local_exp_ms = int(tokens.get("expires_at") or 0) * 1000
+        local_rank = (_refresh_generation(local_refresh, local_exp_ms), local_exp_ms)
+        if local_rank > pool_rank:
+            # 客户端令牌更新，不反向覆盖，交给 sync_account_from_local 拉回
+            return [], []
+    native_raw, _native_mtime, _native_err = _native_session_source()
+    if native_raw is not None:
+        nat_account = native_raw.get("account") if isinstance(native_raw.get("account"), dict) else {}
+        if str(nat_account.get("uid") or "") == uid:
+            try:
+                nat_tokens = _session_tokens(native_raw)
+            except Exception:  # noqa: BLE001
+                nat_tokens = None
+            if nat_tokens:
+                local_refresh = nat_tokens.get("refresh_token") or ""
+                local_exp_ms = int(nat_tokens.get("expires_at") or 0) * 1000
+                local_rank = (_refresh_generation(local_refresh, local_exp_ms), local_exp_ms)
+                if local_rank > pool_rank:
+                    return [], []
+    fields = {"access_token": pool_access}
+    if pool_refresh:
+        fields["refresh_token"] = pool_refresh
+    if pool_exp_ms:
+        fields["expires_at"] = pool_exp_ms // 1000
+    domain = pool_auth.get("domain")
+    if isinstance(domain, str) and domain:
+        fields["domain"] = domain
+    errors = []
+    updated = write_tokens_to_local_sessions(uid, fields, errors=errors)
+    return updated, errors

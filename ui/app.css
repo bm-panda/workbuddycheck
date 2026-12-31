@@ -574,6 +574,40 @@ select {
   box-shadow: var(--ring);
 }
 
+.input {
+  width: 100%;
+  font-size: var(--text-base);
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface);
+  color: var(--text);
+  box-sizing: border-box;
+}
+
+.input:hover {
+  border-color: var(--line-strong);
+}
+
+.input:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
+.backup-modal {
+  max-width: 440px;
+}
+
+.backup-field {
+  margin-top: 12px;
+}
+
+#backup-hint {
+  margin: 10px 0 0;
+  word-break: break-all;
+}
+
 .button-row {
   display: flex;
   gap: 8px;

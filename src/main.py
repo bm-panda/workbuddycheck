@@ -25,11 +25,13 @@ if HERE not in sys.path:
 
 import signin  # noqa: E402
 import wb_accounts  # noqa: E402
+import wb_events  # noqa: E402
 import wb_local  # noqa: E402
+import wb_redact  # noqa: E402
 import wb_tencent  # noqa: E402
 
 APP_NAME = "WorkBuddy 自动签到"
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.6.5"
 APP_TAGLINE = "多账号签到 · 成长中心全自动 · 定时无忧"
 
 REFRESH_SKEW = 600
@@ -122,10 +124,23 @@ def _out_text(out):
     out = out if isinstance(out, dict) else {}
     text = out.get("report") or out.get("growth")
     if text:
-        return str(text)
+        return wb_redact.redact(str(text))
     if out.get("http") is not None:
         return "HTTP %s" % out.get("http")
-    return str(out.get("result") or "完成")
+    return wb_redact.redact(str(out.get("result") or "完成"))
+
+
+def _refresh_error_code(failure):
+    return {
+        "rejected": "AUTH_REVOKED",
+        "restricted": "AUTH_RESTRICTED",
+        "rate_limited": "RATE_LIMITED",
+        "server": "UPSTREAM_UNAVAILABLE",
+        "network": "NETWORK",
+        "busy": "REFRESH_BUSY",
+        "missing_refresh": "AUTH_NO_REFRESH",
+        "invalid_response": "AUTH_INVALID_RESPONSE",
+    }.get(str(failure or ""), "AUTH_REFRESH_FAILED")
 
 
 def _persist_refresh_fields(item, session, fields):
@@ -143,6 +158,18 @@ def _persist_refresh_fields(item, session, fields):
     for key, value in fields.items():
         if key in mapping:
             auth[mapping[key]] = value
+    uid = str((session.get("account") or {}).get("uid") or item.get("uid") or "")
+    errors = []
+    try:
+        wb_local.write_tokens_to_local_sessions(uid, fields, errors=errors)
+    except Exception as e:  # noqa: BLE001
+        errors.append(str(e))
+    if errors:
+        detail = wb_redact.redact("；".join(errors[:2]))
+        print("⚠️ 新令牌回写本机客户端登录文件未完成：%s" % detail,
+              file=sys.stderr, flush=True)
+        wb_events.record("local_write_failed", uid=uid, account=item.get("file"),
+                         detail=detail)
 
 
 def _session_expires_at(session):
@@ -171,13 +198,16 @@ def _adopt_local_tokens(item, session):
 
 
 def _refresh_if_needed(item, session):
-    """临近过期或超过保活窗口时自动续期并原子回写。返回 (ok, message)。
+    """临近过期、超过保活窗口或旧域名迁移时自动续期并原子回写。
 
-    若该账号正登在运行中的本机客户端里：续期归客户端负责，脚本只同步其最新
-    token 使用，绝不自己调 refresh_token 顶掉客户端的 RT。
+    返回 (ok, message, fields)。保护规则：
+    - 多设备账号：只同步本机令牌，绝不主动续期；
+    - 正登在运行中的本机客户端里：续期归客户端负责，只同步其最新 token；
+    - 旧 codebuddy.cn 域令牌：即使未过期也续期一次，迁移到 workbuddy.cn；
+    - 刷新前预检客户端加密文件可回写，避免续期成功却写不回去。
     """
     if item.get("external"):
-        return True, ""
+        return True, "", {}
     auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
     expires_at = _session_expires_at(session)
     now = time.time()
@@ -194,24 +224,54 @@ def _refresh_if_needed(item, session):
         stale = now - mtime >= REFRESH_KEEPALIVE_MAX_AGE
         if expires_at <= 0 and now - mtime >= REFRESH_UNKNOWN_EXPIRY_GRACE:
             stale = True
-    if not near_expiry and not stale:
-        return True, ""
+    domain = str(item.get("domain") or auth.get("domain") or "")
+    legacy_domain = wb_tencent.is_legacy_cn_domain(domain)
+    if not near_expiry and not stale and not legacy_domain:
+        return True, "", {}
 
     account = session.get("account") if isinstance(session.get("account"), dict) else {}
     uid = str(item.get("uid") or account.get("uid") or "")
-    holders = wb_local.running_client_holders(uid)
-    if holders:
-        names = "、".join(sorted({str(h["name"]) for h in holders}))
+    if item.get("multi_device"):
         _ok, err = _adopt_local_tokens(item, session)
         if _session_expires_at(session) > time.time() + 30:
-            return True, "本机客户端（%s）在线，已沿用其最新令牌（脚本不主动续期）" % names
+            return True, "该账号已标记为多设备账号，脚本只同步本机令牌、不主动续期", {}
+        wb_events.record("multi_device_expired", uid=uid, account=item.get("file"),
+                         detail=err)
         return False, (
-            "本机客户端（%s）正在运行该账号，但本地令牌已过期或读取失败（%s）；"
-            "为避免并发刷新顶掉客户端登录，脚本本次不主动续期，请稍后待客户端自动续期后重试"
-        ) % (names, err or "客户端可能正在续期")
+            "该账号已标记为多设备账号，脚本不主动续期；本机令牌已过期或读取失败（%s），"
+            "请在其他设备续期后再试" % (wb_redact.redact(err) or "无可用令牌")
+        ), {"failure": "multi_device"}
 
+    holders = wb_local.running_client_holders(uid, include_recent=True)
+    if holders:
+        names = wb_local.holders_label(holders)
+        _ok, err = _adopt_local_tokens(item, session)
+        adopted_domain = str((session.get("auth") or {}).get("domain") or "")
+        still_legacy = legacy_domain and wb_tencent.is_legacy_cn_domain(adopted_domain)
+        if not still_legacy:
+            if _session_expires_at(session) > time.time() + 30:
+                return True, "本机客户端（%s）在线，已沿用其最新令牌（脚本不主动续期）" % names, {}
+            wb_events.record("client_held", uid=uid, account=item.get("file"),
+                             detail=err, holders=names)
+            return False, (
+                "本机客户端（%s）正在运行该账号，但本地令牌已过期或读取失败（%s）；"
+                "为避免并发刷新顶掉客户端登录，脚本本次不主动续期，请稍后待客户端自动续期后重试"
+            ) % (names, wb_redact.redact(err) or "客户端可能正在续期"), {"failure": "client_held"}
+
+    # 在线客户端同步（_adopt_local_tokens）会整体替换 session，旧域名迁移续期前需重取 auth。
+    auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
     if not str(auth.get("refreshToken") or "").strip():
-        return True, ""
+        return True, "", {}
+
+    preflight_ok, preflight_err = wb_local.preflight_token_write(uid)
+    if not preflight_ok:
+        message = "本机登录文件凭据无法加密回写（%s）" % wb_redact.redact(preflight_err)
+        if expires_at > now + 30:
+            return True, "%s，本次跳过续期" % message, {}
+        wb_events.record("preflight_failed", uid=uid, account=item.get("file"),
+                         detail=preflight_err)
+        return False, "%s，为避免续期后无法同步已暂停续期" % message, {
+            "failure": "local_write_unavailable"}
 
     ok, message, fields = wb_tencent.refresh_token(
         auth,
@@ -219,19 +279,18 @@ def _refresh_if_needed(item, session):
         enterprise_id=str(account.get("enterpriseId") or ""),
         device_token=str(session.get("device_token") or ""),
         account_path=path or None,
+        persist=lambda f: _persist_refresh_fields(item, session, f),
     )
     if not ok:
         failure = str((fields or {}).get("failure") or "")
         if failure in ("rate_limited", "busy", "server") and (
                 expires_at > now + REFRESH_SKEW):
-            return True, "保活刷新暂不可用（%s），继续使用现有令牌" % message
-        return False, message
-
-    try:
-        _persist_refresh_fields(item, session, fields)
-    except Exception as e:  # noqa: BLE001
-        return False, "token 已刷新但回写失败（%s: %s）" % (type(e).__name__, e)
-    return True, message
+            return True, "保活刷新暂不可用（%s），继续使用现有令牌" % wb_redact.redact(message), fields
+        wb_events.record("refresh_failed", uid=uid, account=item.get("file"),
+                         failure=failure, error_code=_refresh_error_code(failure),
+                         detail=message)
+        return False, wb_redact.redact(message), fields
+    return True, wb_redact.redact(message), fields
 
 
 def _out_http_code(out):
@@ -256,31 +315,59 @@ def _out_http_code(out):
 def _execute_account(mode, item):
     """执行单个账号，返回 (退出码, 输出 dict)。"""
     if item.get("error"):
-        return 1, {"result": "ERROR", "report": str(item["error"]), "needs_attention": True}
+        return 1, {"result": "ERROR", "error_code": "ACCOUNT_FILE_ERROR",
+                   "report": wb_redact.redact(str(item["error"])),
+                   "needs_attention": True}
     if wb_accounts.is_global_domain(item.get("domain")) or item.get("realm") == "global":
         return 0, {"result": "SKIPPED", "report": "国际版无签到体系，已跳过"}
 
     # 本机客户端会自己续期并轮换 refreshToken；执行前先取一次最新令牌，
     # 避免签到脚本拿着被轮换掉的旧副本，续期时被判失效。
     if item.get("uid") and not item.get("external"):
+        accounts_dir = os.path.dirname(os.path.abspath(item["path"]))
+        uid_text = str(item["uid"])
         try:
-            wb_local.sync_account_from_local(
-                str(item["uid"]), os.path.dirname(os.path.abspath(item["path"])))
+            wb_local.sync_account_from_local(uid_text, accounts_dir)
         except Exception as e:  # noqa: BLE001
-            print("⚠️ %s 本机令牌同步回池未完成：%s" % (_display_name(item), e),
+            print("⚠️ %s 本机令牌同步回池未完成：%s" % (
+                _display_name(item), wb_redact.redact(e)),
+                  file=sys.stderr, flush=True)
+        try:
+            pushed, push_errors = wb_local.reconcile_local_tokens(uid_text, accounts_dir)
+            if pushed:
+                print("ℹ️ %s 已将账号池较新令牌补写到本机登录文件" % _display_name(item),
+                      file=sys.stderr, flush=True)
+            if push_errors:
+                detail = wb_redact.redact("；".join(push_errors[:2]))
+                print("⚠️ %s 账号池令牌补写本机登录文件未完成：%s" % (
+                    _display_name(item), detail), file=sys.stderr, flush=True)
+                wb_events.record("reconcile_failed", uid=uid_text,
+                                 account=item.get("file"), detail=detail)
+        except Exception as e:  # noqa: BLE001
+            print("⚠️ %s 账号池令牌补写本机登录文件异常：%s" % (
+                _display_name(item), wb_redact.redact(e)),
                   file=sys.stderr, flush=True)
 
     try:
         session = signin.load_session_retry(item["path"])
     except Exception as e:  # noqa: BLE001
-        return 1, {"result": "ERROR",
-                   "report": "读取账号文件失败（%s: %s）" % (type(e).__name__, e),
+        return 1, {"result": "ERROR", "error_code": "ACCOUNT_READ_FAILED",
+                   "report": "读取账号文件失败（%s: %s）" % (
+                       type(e).__name__, wb_redact.redact(e)),
                    "needs_attention": True}
 
     if mode != "doctor":
-        ok, message = _refresh_if_needed(item, session)
+        ok, message, fields = _refresh_if_needed(item, session)
         if not ok:
-            return 1, {"result": "AUTH_ERROR", "report": message, "needs_attention": True}
+            failure = str((fields or {}).get("failure") or "")
+            if failure == "multi_device":
+                error_code = "AUTH_MULTI_DEVICE"
+            elif failure == "client_held":
+                error_code = "AUTH_CLIENT_HELD"
+            else:
+                error_code = _refresh_error_code(failure)
+            return 1, {"result": "AUTH_ERROR", "error_code": error_code,
+                       "report": wb_redact.redact(message), "needs_attention": True}
 
     try:
         signin._start_budget(mode)
@@ -293,59 +380,87 @@ def _execute_account(mode, item):
                 and signin._budget_left() > 10):
             account = session.get("account") if isinstance(session.get("account"), dict) else {}
             uid = str(item.get("uid") or account.get("uid") or "")
-            holders = wb_local.running_client_holders(uid)
-            if holders:
-                # 在线客户端持有该号：只同步客户端换新的 token 再重试一次，不动 RT
+            holders = wb_local.running_client_holders(uid, include_recent=True)
+            multi_device = bool(item.get("multi_device"))
+            if holders or multi_device:
+                # 在线客户端持有该号 / 多设备账号：只同步本机换新的 token 重试一次，不动 RT
                 old_at = str((session.get("auth") or {}).get("accessToken") or "")
                 adopt_ok, adopt_err = _adopt_local_tokens(item, session)
                 new_at = str((session.get("auth") or {}).get("accessToken") or "")
                 if adopt_ok and new_at and new_at != old_at:
                     signin._start_budget(mode)
                     return signin.run_account(mode, session)
-                names = "、".join(sorted({str(h["name"]) for h in holders}))
                 out = dict(out)
+                if multi_device and not holders:
+                    held = "该账号已标记为多设备账号，脚本未主动刷新 RT，请在其他设备续期后再试"
+                    error_code = "AUTH_MULTI_DEVICE"
+                else:
+                    names = wb_local.holders_label(holders)
+                    held = (
+                        "该账号正由本机客户端（%s）在线持有，脚本未主动刷新 RT，"
+                        "请稍后待客户端自动续期后重试" % names)
+                    error_code = "AUTH_CLIENT_HELD"
                 out["report"] = (
-                    "%s；该账号正由本机客户端（%s）在线持有，脚本未主动刷新 RT，"
-                    "请稍后待客户端自动续期后重试" % (
-                        out.get("report") or "HTTP 401", names)) if adopt_ok else (
+                    "%s；%s" % (out.get("report") or "HTTP 401", held)) if adopt_ok else (
                     "%s；同步本机客户端最新令牌失败（%s），脚本未主动刷新 RT" % (
-                        out.get("report") or "HTTP 401", adopt_err))
+                        out.get("report") or "HTTP 401", wb_redact.redact(adopt_err)))
+                out["error_code"] = error_code
+                wb_events.record("http_401_held", uid=uid, account=item.get("file"),
+                                 error_code=error_code, detail=held,
+                                 mode=mode)
                 return 1, out
 
             auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
+            preflight_ok, preflight_err = wb_local.preflight_token_write(uid)
+            if not preflight_ok:
+                out = dict(out)
+                out["report"] = "%s；本机登录文件凭据无法加密回写（%s），已跳过自动续期" % (
+                    out.get("report") or "HTTP 401", wb_redact.redact(preflight_err))
+                out["error_code"] = "AUTH_LOCAL_WRITE_UNAVAILABLE"
+                wb_events.record("http_401_preflight_failed", uid=uid,
+                                 account=item.get("file"),
+                                 detail=preflight_err, mode=mode)
+                return 1, out
             ok, message, fields = wb_tencent.refresh_token(
                 auth,
                 uid=str(account.get("uid") or ""),
                 enterprise_id=str(account.get("enterpriseId") or ""),
                 device_token=str(session.get("device_token") or ""),
                 account_path=str(item.get("path") or "") or None,
+                persist=lambda f: _persist_refresh_fields(item, session, f),
             )
             if ok:
-                try:
-                    _persist_refresh_fields(item, session, fields)
-                except Exception as e:  # noqa: BLE001
-                    return 1, {"result": "AUTH_ERROR",
-                               "report": "令牌已续期但回写账号文件失败（%s），请重试" % e,
-                               "needs_attention": True}
                 signin._start_budget(mode)
                 code, out = signin.run_account(mode, session)
             elif fields.get("failure") == "rejected":
+                wb_events.record("http_401_refresh_rejected", uid=uid,
+                                 account=item.get("file"), detail=message, mode=mode)
                 return 1, {
-                    "result": "AUTH_ERROR",
+                    "result": "AUTH_ERROR", "error_code": "AUTH_REVOKED",
                     "report": "登录凭证已被服务端撤销或失效，请重新扫码登录",
                     "needs_attention": True,
                 }
             elif fields.get("failure") == "restricted":
+                wb_events.record("http_401_refresh_restricted", uid=uid,
+                                 account=item.get("file"), detail=message, mode=mode)
                 return 1, {
-                    "result": "FORBIDDEN", "http": 403,
-                    "report": message, "needs_attention": True,
+                    "result": "FORBIDDEN", "http": 403, "error_code": "AUTH_RESTRICTED",
+                    "report": wb_redact.redact(message), "needs_attention": True,
                 }
+            else:
+                wb_events.record("http_401_refresh_failed", uid=uid,
+                                 account=item.get("file"),
+                                 failure=str(fields.get("failure") or ""),
+                                 detail=message, mode=mode)
         return code, out
     except signin.AuthError as e:
-        return 1, e.output()
+        out = e.output()
+        out.setdefault("error_code", "AUTH_%s" % (e.reason or "ERROR"))
+        return 1, out
     except Exception as e:  # noqa: BLE001
-        return 1, {"result": "ERROR",
-                   "report": "脚本运行异常（%s: %s）" % (type(e).__name__, e),
+        return 1, {"result": "ERROR", "error_code": "INTERNAL_ERROR",
+                   "report": "脚本运行异常（%s: %s）" % (
+                       type(e).__name__, wb_redact.redact(e)),
                    "needs_attention": True}
 
 
@@ -431,10 +546,23 @@ def _run_accounts(mode, accounts_dir, stream=None, on_event=None):
             code, out = 0, {"result": "SKIPPED",
                             "report": "已按账号设置跳过定时任务"}
         else:
-            if stream:
-                print("[%d/%d] %s：开始执行..." % (index, total, name),
-                      file=stream, flush=True)
-            code, out = _execute_account(mode, item)
+            lock_token = None
+            locked_path = ""
+            if item.get("path") and not item.get("external"):
+                locked_path = str(item["path"])
+                lock_token = wb_accounts.acquire_run_lock(locked_path)
+            if lock_token == "":
+                code, out = 0, {"result": "SKIPPED", "error_code": "ACCOUNT_BUSY",
+                                "report": "另一个任务正在处理该账号，本次跳过"}
+            else:
+                if stream:
+                    print("[%d/%d] %s：开始执行..." % (index, total, name),
+                          file=stream, flush=True)
+                try:
+                    code, out = _execute_account(mode, item)
+                finally:
+                    if lock_token:
+                        wb_accounts.release_run_lock(locked_path, lock_token)
         results.append({"item": item, "code": code, "out": out})
         if stream:
             print("[%d/%d] %s %s：%s" % (

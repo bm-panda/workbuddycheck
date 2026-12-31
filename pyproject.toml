@@ -1,11 +1,11 @@
 [project]
 name = "workbuddy-auto-signin"
-version = "1.6.2"
+version = "1.6.5"
 description = "WorkBuddy 每日自动签到领积分（不忙脚本盒子版）"
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
-dependencies = []
+dependencies = ["pycryptodome>=3.19"]
 
 [tool.uv]
 package = false

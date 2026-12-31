@@ -22,6 +22,8 @@ import sqlite3
 import tempfile
 import time
 
+import wb_atomic
+
 PERSONA_FILES = ("IDENTITY.md", "SOUL.md", "USER.md", "BOOTSTRAP.md")
 MEMORY_JSON_RE = re.compile(r"RAW_JSON_START\s*(.*?)\s*RAW_JSON_END", re.S)
 CLOUD_TRANSPORT = "cloud"
@@ -84,7 +86,7 @@ def _atomic_write_bytes(path, data):
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        wb_atomic.replace_with_retry(tmp_name, path)
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -533,7 +535,7 @@ def _snapshot_sqlite(src, dest):
     finally:
         dst_con.close()
         src_con.close()
-    os.replace(tmp, dest)
+    wb_atomic.replace_with_retry(tmp, dest)
     return True
 
 
@@ -543,7 +545,7 @@ def _restore_sqlite(snapshot, dest):
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     tmp = dest + ".restore.tmp"
     shutil.copy2(snapshot, tmp)
-    os.replace(tmp, dest)
+    wb_atomic.replace_with_retry(tmp, dest)
     for suffix in ("-wal", "-shm", "-journal"):
         path = dest + suffix
         if os.path.exists(path):

@@ -34,6 +34,7 @@ WORKBUDDY_AUTH_FILE 指定。任何模式下都不会打印令牌，可安全分
 """
 
 import base64
+import hashlib
 import json
 import math
 import os
@@ -155,31 +156,62 @@ function nativeStorage() {
     return storage;
   } catch (_) { failure('RUNTIME_UNAVAILABLE'); }
 }
-function decrypt(envelope) {
+function storageKey() {
   let payload;
   try { payload = JSON.parse(nativeStorage().loggerGet()); }
   catch (_) { failure('RUNTIME_UNAVAILABLE'); }
+  if (!object(payload) || payload.version !== 1) failure('RUNTIME_UNAVAILABLE');
+  let secret;
+  try { secret = base64(payload.atRestSecretKey, 32); }
+  catch (_) { failure('RUNTIME_UNAVAILABLE'); }
+  const empty = secret.every(b => b === 0);
+  secret.fill(0);
+  if (empty) failure('RUNTIME_UNAVAILABLE');
+  return crypto.createHash('sha256').update(payload.atRestSecretKey, 'utf8').digest();
+}
+function envelopeAad(keyId) {
+  const lp = s => {
+    const bytes = Buffer.from(s, 'utf8');
+    const length = Buffer.alloc(4); length.writeUInt32BE(bytes.length);
+    return Buffer.concat([length, bytes]);
+  };
+  return Buffer.concat([Buffer.from('WB-AAD\0', 'ascii'), Buffer.from([1]),
+    lp('WBEV1'), lp('sym-v1'), Buffer.from([0, 0, 0, 1]), lp(keyId), Buffer.from([2, 0, 0])]);
+}
+function keyMatches(key, keyId) {
+  if (crypto.createHash('sha256').update(key).digest('hex').slice(0, 16) !== keyId)
+    failure('KEY_MISMATCH');
+}
+function encrypt(value, keyId) {
   let key;
   let plaintext;
   try {
-    if (!object(payload) || payload.version !== 1) failure('RUNTIME_UNAVAILABLE');
-    let secret;
-    try { secret = base64(payload.atRestSecretKey, 32); }
-    catch (_) { failure('RUNTIME_UNAVAILABLE'); }
-    const empty = secret.every(b => b === 0);
-    secret.fill(0);
-    if (empty) failure('RUNTIME_UNAVAILABLE');
-    key = crypto.createHash('sha256').update(payload.atRestSecretKey, 'utf8').digest();
-    payload = null;
-    if (crypto.createHash('sha256').update(key).digest('hex').slice(0, 16) !== envelope.keyId)
-      failure('KEY_MISMATCH');
-    const lp = s => {
-      const bytes = Buffer.from(s, 'utf8');
-      const length = Buffer.alloc(4); length.writeUInt32BE(bytes.length);
-      return Buffer.concat([length, bytes]);
-    };
-    const aad = Buffer.concat([Buffer.from('WB-AAD\0', 'ascii'), Buffer.from([1]),
-      lp('WBEV1'), lp('sym-v1'), Buffer.from([0, 0, 0, 1]), lp(envelope.keyId), Buffer.from([2, 0, 0])]);
+    key = storageKey();
+    keyMatches(key, keyId);
+    plaintext = Buffer.from(value, 'utf8');
+    const nonce = crypto.randomBytes(12);
+    let sealed;
+    let tag;
+    try {
+      const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce, {authTagLength: 16});
+      cipher.setAAD(envelopeAad(keyId));
+      sealed = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+      tag = cipher.getAuthTag();
+    } catch (_) { failure('DECRYPT_FAILED'); }
+    return {suite: 1, keyId, nonce: nonce.toString('base64'),
+      authTag: tag.toString('base64'), ciphertext: sealed.toString('base64')};
+  } finally {
+    if (key) key.fill(0);
+    if (plaintext) plaintext.fill(0);
+  }
+}
+function decrypt(envelope) {
+  let key;
+  let plaintext;
+  try {
+    key = storageKey();
+    keyMatches(key, envelope.keyId);
+    const aad = envelopeAad(envelope.keyId);
     try {
       const cipher = crypto.createDecipheriv('aes-256-gcm', key, envelope.nonce, {authTagLength: 16});
       cipher.setAAD(aad); cipher.setAuthTag(envelope.tag);
@@ -214,6 +246,11 @@ process.stdin.on('end', () => {
       reply({ok: true, electron: process.versions.electron || 'unknown'});
     } else if (request.operation === 'decrypt') {
       reply({ok: true, accessToken: decrypt(decode(request.value))});
+    } else if (request.operation === 'encrypt') {
+      if (typeof request.value !== 'string' || !request.value.length || request.value.length > 32768 ||
+          !/^[A-Za-z0-9._~+\/-]+=*$/.test(request.value)) failure('INVALID_FORMAT');
+      const template = decode(request.template);
+      reply({ok: true, envelope: encrypt(request.value, template.keyId)});
     } else failure('HELPER_PROTOCOL');
   } catch (e) {
     const reasons = ['INVALID_FORMAT','UNSUPPORTED_ENVELOPE','RUNTIME_UNAVAILABLE',
@@ -514,6 +551,24 @@ def _run_auth_helper(exe, request):
         if request["operation"] == "decrypt":
             if set(reply) != {"version", "ok", "accessToken"} or not _valid_token(reply.get("accessToken")):
                 raise AuthError("HELPER_PROTOCOL")
+        elif request["operation"] == "encrypt":
+            envelope = reply.get("envelope")
+            if (set(reply) != {"version", "ok", "envelope"} or not isinstance(envelope, dict)
+                    or set(envelope) != {"suite", "keyId", "nonce", "authTag", "ciphertext"}
+                    or type(envelope.get("suite")) is not int or envelope["suite"] != 1
+                    or not isinstance(envelope.get("keyId"), str)
+                    or re.fullmatch(r"[0-9a-f]{16}", envelope["keyId"]) is None):
+                raise AuthError("HELPER_PROTOCOL")
+            try:
+                for field, length in (("nonce", 12), ("authTag", 16)):
+                    raw = base64.b64decode(envelope[field], validate=True)
+                    if len(raw) != length:
+                        raise ValueError()
+                if not isinstance(envelope["ciphertext"], str):
+                    raise ValueError()
+                base64.b64decode(envelope["ciphertext"], validate=True)
+            except (ValueError, TypeError):
+                raise AuthError("HELPER_PROTOCOL") from None
         elif (set(reply) != {"version", "ok", "electron"} or not isinstance(reply.get("electron"), str)
               or re.fullmatch(r"[0-9A-Za-z.+-]{1,64}", reply["electron"]) is None):
             raise AuthError("HELPER_PROTOCOL")
@@ -550,6 +605,25 @@ def decrypt_field(value):
     _start_budget("doctor")
     return _run_auth_helper(
         find_workbuddy_runtime(), {"operation": "decrypt", "value": value})["accessToken"]
+
+
+def encrypt_field(value, template):
+    """按已有字段信封的密钥与格式重新加密明文凭据（保留 sym-v1 信封，不降级明文）。
+
+    与 WorkDaddy 的 wdCompatEncryptAuthJson 一致：客户端登录文件原本使用
+    $wbEncrypted 信封时，回写必须继续加密；模板不可用或密钥不匹配时抛出 AuthError，
+    由调用方拒绝写入而不是写成明文。
+    """
+    if not isinstance(value, str) or not _valid_token(value):
+        raise AuthError("INVALID_FORMAT")
+    if _token_format(template) != "sym-v1":
+        raise AuthError("UNSUPPORTED_ENVELOPE")
+    _start_budget("doctor")
+    reply = _run_auth_helper(
+        find_workbuddy_runtime(), {"operation": "encrypt", "value": value, "template": template})
+    raw = json.dumps(reply["envelope"], separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return {"$wbEncrypted": 1,
+            "envelope": base64.b64encode(raw).decode("ascii")}
 
 
 def run_doctor(session):
@@ -681,6 +755,26 @@ def load_session_retry(auth_file, attempts=3, delay=2.0):
     raise last
 
 
+def _device_headers_enabled():
+    return os.environ.get("WORKBUDDY_DEVICE_HEADERS", "hub").strip().lower() != "off"
+
+
+def _device_fingerprint(uid):
+    """按 uid 稳定派生设备指纹，与 wb_tencent / workbuddy2api 算法保持一致。"""
+    u = str(uid or "").strip()
+    if not u or not _device_headers_enabled():
+        return {}
+
+    def derive(purpose):
+        return hashlib.sha256(("wb2a:%s:%s" % (purpose, u)).encode()).hexdigest()[:36]
+
+    return {"X-Machine-ID": derive("machine"), "X-Session-ID": derive("session")}
+
+
+def _client_ua():
+    return "WorkBuddy/%s" % os.environ.get("WORKBUDDY_CLIENT_VERSION", "5.11.3")
+
+
 def build_headers(session):
     _validate_session(session)
     auth = session.get("auth") or {}
@@ -694,8 +788,9 @@ def build_headers(session):
         "Authorization": "Bearer %s" % token,
         "Content-Type": "application/json",
         "X-User-Id": uid,
-        "User-Agent": "WorkBuddy",
+        "User-Agent": _client_ua(),
     }
+    headers.update(_device_fingerprint(uid))
     if account.get("enterpriseId"):
         headers["X-Enterprise-Id"] = account["enterpriseId"]
         headers["X-Tenant-Id"] = account["enterpriseId"]

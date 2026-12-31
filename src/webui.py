@@ -21,7 +21,10 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import signin
 import wb_accounts
+import wb_backup
+import wb_events
 import wb_local
+import wb_redact
 import wb_shared
 import wb_tencent
 
@@ -69,7 +72,20 @@ def _idle_run():
     }
 
 
-def _credit_error_result(message, kind="unknown", status=0, code=0, detail=""):
+def _persist_credit_tokens(item, uid, fields, accounts_dir):
+    wb_accounts.update_tokens(item["file"], fields, accounts_dir)
+    errors = []
+    try:
+        wb_local.write_tokens_to_local_sessions(uid, fields, errors=errors)
+    except Exception as e:  # noqa: BLE001
+        errors.append(str(e))
+    if errors:
+        wb_events.record("local_write_failed", uid=uid, account=item.get("file"),
+                         detail="；".join(errors[:2]), source="credits")
+
+
+def _credit_error_result(message, kind="unknown", status=0, code=0, detail="",
+                         error_code=""):
     try:
         status_int = int(status or 0)
     except (TypeError, ValueError):
@@ -78,17 +94,26 @@ def _credit_error_result(message, kind="unknown", status=0, code=0, detail=""):
         code_int = int(code or 0)
     except (TypeError, ValueError):
         code_int = 0
+    kind_text = str(kind or "unknown")
+    if not error_code:
+        error_code = {
+            "auth": "AUTH", "permission": "PERMISSION",
+            "rate_limit": "RATE_LIMITED", "gateway": "AUTH_GATEWAY_UNAVAILABLE",
+            "server": "UPSTREAM_ERROR", "network": "NETWORK",
+            "local": "LOCAL_ERROR", "busy": "REFRESH_BUSY", "http": "HTTP_ERROR",
+        }.get(kind_text, "UNKNOWN")
     return {
         "ok": False,
         "credits": None,
         "unlimited": False,
         "expired": False,
-        "message": str(message),
-        "error_kind": str(kind or "unknown"),
+        "message": wb_redact.redact(message),
+        "error_kind": kind_text,
+        "error_code": str(error_code),
         "http_status": status_int,
         "code": code_int,
         "auth_suspect": False,
-        "detail": str(detail or ""),
+        "detail": wb_redact.redact(str(detail or "")),
         "expiring_at": 0,
         "expiring_credits": 0,
         "expiry_known": False,
@@ -131,6 +156,7 @@ class UISession(object):
                 "expires_at": int(item.get("expires_at") or 0),
                 "realm": str(item.get("realm") or ""),
                 "skip_tasks": bool(item.get("skip_tasks")),
+                "multi_device": bool(item.get("multi_device")),
                 "error": str(item.get("error") or ""),
             })
         return {
@@ -138,6 +164,27 @@ class UISession(object):
             "has_fallback": self._has_fallback(),
             "accounts_dir": self.accounts_dir,
         }
+
+    def set_account_flag(self, filename, key, value):
+        """设置账号级标记（如 multi_device），返回最新账号列表。"""
+        if key != "multi_device":
+            raise ValueError("不支持的账号设置项")
+        if not filename:
+            raise ValueError("缺少账号文件名")
+        wb_accounts.set_flag(filename, key, bool(value), self.accounts_dir)
+        self.invalidate_credits(filename)
+        return self.accounts_snapshot()
+
+    def export_accounts(self, password):
+        """把账号目录全部账号加密导出到默认备份路径。"""
+        result = wb_backup.export_accounts(self.accounts_dir, password)
+        return dict(result, ok=True)
+
+    def import_accounts(self, password, path):
+        """从加密备份文件导入账号，返回导入统计与最新账号列表。"""
+        result = wb_backup.import_accounts(self.accounts_dir, password, path)
+        self.invalidate_credits()
+        return dict(result, ok=True, snapshot=self.accounts_snapshot())
 
     def invalidate_credits(self, filename=None):
         with self.credits_lock:
@@ -192,15 +239,28 @@ class UISession(object):
         if result.get("expired") and result.get("error_kind") == "auth":
             result["model_quotas"] = []
             result["model_quota_ok"] = False
+            result["model_quota_error_kind"] = ""
+            result["model_quota_message"] = ""
+            result["model_quota_rate_limited_until"] = 0
             return result
         try:
             fresh = signin.load_session_retry(item["path"])
             quota = wb_tencent.fetch_model_quotas(fresh)
             result["model_quotas"] = quota.get("items") or []
             result["model_quota_ok"] = bool(quota.get("ok"))
-        except Exception:  # noqa: BLE001
+            result["model_quota_error_kind"] = str(quota.get("error_kind") or "")
+            result["model_quota_message"] = (
+                wb_redact.redact(str(quota.get("message") or ""))
+                if not quota.get("ok") else "")
+            result["model_quota_rate_limited_until"] = int(
+                quota.get("rate_limited_until") or 0)
+        except Exception as e:  # noqa: BLE001
             result["model_quotas"] = []
             result["model_quota_ok"] = False
+            result["model_quota_error_kind"] = "local"
+            result["model_quota_message"] = wb_redact.redact(
+                "模型额度查询异常（%s）" % type(e).__name__)
+            result["model_quota_rate_limited_until"] = 0
         return result
 
     def _fetch_credit_with_auth(self, item):
@@ -261,16 +321,26 @@ class UISession(object):
         auth = session.get("auth") if isinstance(session.get("auth"), dict) else {}
         account = session.get("account") if isinstance(session.get("account"), dict) else {}
         uid = str(account.get("uid") or "")
-        holders = wb_local.running_client_holders(uid)
-        if holders:
-            names = "、".join(sorted({str(h["name"]) for h in holders}))
+        holders = wb_local.running_client_holders(uid, include_recent=True)
+        multi_device = bool(item.get("multi_device"))
+        if holders or multi_device:
+            if holders:
+                names = wb_local.holders_label(holders)
+                holder_text = "该账号正由本机客户端（%s）在线持有" % names
+                holder_code = "AUTH_CLIENT_HELD"
+            else:
+                holder_text = "该账号已标记为多设备账号"
+                holder_code = "AUTH_MULTI_DEVICE"
             try:
                 wb_local.sync_account_from_local(uid, self.accounts_dir)
                 new_session = signin.load_session_retry(item["path"])
             except Exception as e:  # noqa: BLE001
+                wb_events.record("credit_401_held", uid=uid, account=item.get("file"),
+                                 error_code=holder_code, detail=str(e))
                 result = _credit_error_result(
-                    "该账号正由本机客户端（%s）在线持有，同步最新令牌失败（%s），未主动刷新 RT；请稍后重试"
-                    % (names, e), kind="gateway", status=0)
+                    "%s，同步最新令牌失败（%s），未主动刷新 RT；请稍后重试"
+                    % (holder_text, wb_redact.redact(e)), kind="gateway", status=0,
+                    error_code=holder_code)
                 result["auth_definitive"] = True
                 return result
             new_auth = new_session.get("auth") if isinstance(new_session.get("auth"), dict) else {}
@@ -281,9 +351,21 @@ class UISession(object):
                 if retry.get("ok") or retry.get("unlimited"):
                     self._clear_auth_failure(uid)
                     return retry
+            wb_events.record("credit_401_held", uid=uid, account=item.get("file"),
+                             error_code=holder_code, detail=holder_text)
             result = _credit_error_result(
-                "该账号正由本机客户端（%s）在线持有，脚本未主动刷新 RT；请稍后刷新重试" % names,
-                kind="gateway", status=0)
+                "%s，脚本未主动刷新 RT；请稍后刷新重试" % holder_text,
+                kind="gateway", status=0, error_code=holder_code)
+            result["auth_definitive"] = True
+            return result
+        preflight_ok, preflight_err = wb_local.preflight_token_write(uid)
+        if not preflight_ok:
+            wb_events.record("credit_401_preflight_failed", uid=uid,
+                             account=item.get("file"), detail=preflight_err)
+            result = _credit_error_result(
+                "本机登录文件凭据无法加密回写（%s），已跳过自动续期"
+                % wb_redact.redact(preflight_err),
+                kind="local", error_code="AUTH_LOCAL_WRITE_UNAVAILABLE")
             result["auth_definitive"] = True
             return result
         ok, message, fields = wb_tencent.refresh_token(
@@ -292,19 +374,35 @@ class UISession(object):
             enterprise_id=str(account.get("enterpriseId") or ""),
             device_token=str(session.get("device_token") or ""),
             account_path=str(item.get("path") or "") or None,
+            persist=lambda f: _persist_credit_tokens(
+                item, uid, f, self.accounts_dir),
         )
         fields = fields if isinstance(fields, dict) else {}
         if not ok:
+            if fields.get("persist_error"):
+                wb_events.record("credit_401_persist_failed", uid=uid,
+                                 account=item.get("file"),
+                                 detail=fields["persist_error"])
+                result = _credit_error_result(
+                    "令牌已续期但写入账号文件失败（%s）" % fields["persist_error"],
+                    kind="local", error_code="PERSIST_FAILED")
+                result["auth_definitive"] = False
+                return result
             failure = str(fields.get("failure") or "")
             if failure == "restricted":
+                wb_events.record("credit_401_refresh_restricted", uid=uid,
+                                 account=item.get("file"), detail=message)
                 result = _credit_error_result(
                     message or "账号访问受限（安全策略/风控），请在官方客户端核实",
                     kind="permission", status=fields.get("status") or 403,
-                    code=fields.get("code") or 0)
+                    code=fields.get("code") or 0, error_code="AUTH_RESTRICTED")
                 result["auth_definitive"] = True
                 return result
             if failure in ("network", "rate_limited", "server", "http",
                            "busy", "invalid_response"):
+                wb_events.record("credit_401_refresh_failed", uid=uid,
+                                 account=item.get("file"), failure=failure,
+                                 detail=message)
                 kind = {
                     "network": "network",
                     "rate_limited": "rate_limit",
@@ -316,7 +414,15 @@ class UISession(object):
                 result = _credit_error_result(
                     "令牌续期失败：%s" % message, kind=kind,
                     status=first_result.get("http_status") or fields.get("status") or 0,
-                    code=fields.get("code") or 0)
+                    code=fields.get("code") or 0,
+                    error_code={
+                        "network": "NETWORK",
+                        "rate_limited": "RATE_LIMITED",
+                        "server": "UPSTREAM_UNAVAILABLE",
+                        "http": "HTTP_ERROR",
+                        "busy": "REFRESH_BUSY",
+                        "invalid_response": "AUTH_INVALID_RESPONSE",
+                    }.get(failure, "AUTH_REFRESH_FAILED"))
                 result["auth_definitive"] = False
                 return result
             result = dict(first_result)
@@ -326,11 +432,17 @@ class UISession(object):
                 "unlimited": False,
                 "expired": True,
                 "error_kind": "auth",
+                "error_code": "AUTH_REVOKED" if failure == "rejected" else "AUTH_REFRESH_FAILED",
                 "auth_suspect": False,
                 "auth_definitive": True,
                 "message": "%s；自动续期失败：%s" % (
-                    str(first_result.get("message") or "登录状态已失效"), message),
+                    wb_redact.redact(str(first_result.get("message") or "登录状态已失效")),
+                    wb_redact.redact(message)),
             })
+            wb_events.record(
+                "credit_401_refresh_rejected" if failure == "rejected" else "credit_401_refresh_failed",
+                uid=uid, account=item.get("file"), failure=failure,
+                error_code=result["error_code"], detail=message)
             return result
 
         self._clear_auth_failure(uid)
@@ -345,12 +457,6 @@ class UISession(object):
         if fields.get("domain"):
             new_auth["domain"] = fields["domain"]
         new_session["auth"] = new_auth
-        try:
-            wb_accounts.update_tokens(item["file"], fields, self.accounts_dir)
-        except Exception as e:  # noqa: BLE001
-            return _credit_error_result(
-                "令牌续期成功但写入账号文件失败（%s: %s）" % (
-                    type(e).__name__, e), kind="local")
         retry = wb_tencent.fetch_credits(new_session)
         if not retry.get("ok") and not retry.get("unlimited"):
             retry = dict(retry)
@@ -448,6 +554,22 @@ class UISession(object):
         return {"ok": True, "file": filename, "existed": existed,
                 "message": ("已更新本机账号：%s" if existed else "已导入本机账号：%s")
                            % filename}
+
+    def local_repair_conversations(self):
+        self._ensure_idle("正在执行签到，请等待完成后再修复会话归属")
+        with self.local_lock:
+            uid = wb_local.effective_codebuddy_uid()
+            if not uid:
+                raise wb_local.LocalError(
+                    "未检测到 WorkBuddy Code 当前登录账号，无法修复会话归属")
+            result = wb_shared.sync_codebuddy_conversations(uid)
+        return {
+            "ok": True,
+            "uid": uid,
+            "conversations": int(result.get("conversations") or 0),
+            "message": "已修复会话归属：%d 条会话 → %s" % (
+                int(result.get("conversations") or 0), uid[:8]),
+        }
 
     def delete_account(self, filename):
         with self.run_lock:
@@ -746,6 +868,32 @@ class _Handler(BaseHTTPRequestHandler):
                     self._json(400, {"error": str(e)})
                 else:
                     self._json(200, {"ok": True})
+            elif path == "/api/accounts/flag":
+                filename = str(body.get("file") or "")
+                key = str(body.get("key") or "")
+                try:
+                    snapshot = session.set_account_flag(
+                        filename, key, body.get("value") is True)
+                except (ValueError, wb_accounts.AccountError) as e:
+                    self._json(400, {"error": str(e)})
+                else:
+                    self._json(200, dict(snapshot, ok=True))
+            elif path == "/api/accounts/export":
+                try:
+                    result = session.export_accounts(str(body.get("password") or ""))
+                except wb_backup.BackupError as e:
+                    self._json(400, {"error": str(e)})
+                else:
+                    self._json(200, result)
+            elif path == "/api/accounts/import":
+                try:
+                    result = session.import_accounts(
+                        str(body.get("password") or ""),
+                        str(body.get("path") or "").strip())
+                except wb_backup.BackupError as e:
+                    self._json(400, {"error": str(e)})
+                else:
+                    self._json(200, result)
             elif path == "/api/local/switch":
                 target = str(body.get("target") or "")
                 filename = str(body.get("file") or "")
@@ -767,6 +915,8 @@ class _Handler(BaseHTTPRequestHandler):
                     self._json(400, {"error": "缺少客户端"})
                     return
                 self._local_action(lambda: session.local_import(target))
+            elif path == "/api/local/repair-conversations":
+                self._local_action(lambda: session.local_repair_conversations())
             elif path == "/api/run/start":
                 try:
                     self._json(200, session.run_start(str(body.get("mode") or "")))
@@ -778,8 +928,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(404, {"error": "not found"})
         except Exception as e:  # noqa: BLE001
             try:
-                self._json(500, {"error": "服务端异常（%s: %s）" % (
-                    type(e).__name__, e)})
+                self._json(500, {"error": wb_redact.redact(
+                    "服务端异常（%s: %s）" % (type(e).__name__, e))})
             except Exception:  # noqa: BLE001
                 pass
 
@@ -787,15 +937,15 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             self._json(200, action())
         except wb_local.LocalError as e:
-            self._json(400, {"error": str(e)})
+            self._json(400, {"error": wb_redact.redact(str(e))})
         except wb_accounts.AccountError as e:
-            self._json(400, {"error": str(e)})
+            self._json(400, {"error": wb_redact.redact(str(e))})
         except wb_tencent.TencentError as e:
-            self._json(502, {"error": str(e)})
+            self._json(502, {"error": wb_redact.redact(str(e))})
         except RuntimeError as e:
-            self._json(409, {"error": str(e)})
+            self._json(409, {"error": wb_redact.redact(str(e))})
         except ValueError as e:
-            self._json(400, {"error": str(e)})
+            self._json(400, {"error": wb_redact.redact(str(e))})
 
     def _authorized(self, parsed, query):
         token = self.server.session.token
